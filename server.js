@@ -358,9 +358,23 @@ app.get('/v1/drivers', auth, requireRole('admin'), async (req, res) => {
 });
 
 app.get('/v1/drivers/available', auth, async (req, res) => {
+ const district = String(req.query.district || '').trim();
+ // Drivers of the requested district come first; drivers with no district set are kept
+ // as a fallback so a district is never silently shown as empty. Phone is not returned.
+ if (district) {
  const { rows } = await pool.query(
- `SELECT id, name, phone, vehicle, preferred_district, completed_trips
- FROM users WHERE role='driver' AND availability_status='available'`
+ `SELECT id, name, vehicle, preferred_district, completed_trips
+ FROM users WHERE role='driver' AND availability_status='available'
+ AND (preferred_district = $1 OR preferred_district IS NULL OR preferred_district = '')
+ ORDER BY (preferred_district = $1) DESC, completed_trips DESC`,
+ [district]
+ );
+ return res.json(rows);
+ }
+ const { rows } = await pool.query(
+ `SELECT id, name, vehicle, preferred_district, completed_trips
+ FROM users WHERE role='driver' AND availability_status='available'
+ ORDER BY completed_trips DESC`
  );
  res.json(rows);
 });
