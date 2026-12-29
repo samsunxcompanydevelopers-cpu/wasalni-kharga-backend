@@ -366,7 +366,7 @@ app.get('/v1/drivers/available', auth, async (req, res) => {
  `SELECT id, name, vehicle, preferred_district, completed_trips
  FROM users WHERE role='driver' AND availability_status='available'
  AND (preferred_district = $1 OR preferred_district IS NULL OR preferred_district = '')
- ORDER BY (preferred_district = $1) DESC, completed_trips DESC`,
+ ORDER BY (preferred_district = $1) DESC NULLS LAST, completed_trips DESC`,
  [district]
  );
  return res.json(rows);
@@ -492,4 +492,3 @@ initDB().then(() => {
  console.error('DB Init Failed:', err);
  process.exit(1);
 });
-
