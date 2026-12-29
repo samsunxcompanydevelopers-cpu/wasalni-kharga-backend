@@ -18,7 +18,7 @@ const pool = new Pool({
 
 const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_render';
 const DEFAULT_COMMISSION = Number(process.env.APP_COMMISSION_PCT || 20);
-const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 10);
+const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 25);
 
 async function initDB() {
  await pool.query(`
@@ -213,7 +213,7 @@ async function createAndDispatch(req, res, type) {
  !Number.isFinite(discountNum) || discountNum < 0) {
  return res.status(400).json({ error: 'قيم المبالغ غير صحيحة' });
  }
- const minFee = Number.isFinite(MIN_DELIVERY_FEE) && MIN_DELIVERY_FEE > 0 ? MIN_DELIVERY_FEE : 10;
+ const minFee = Number.isFinite(MIN_DELIVERY_FEE) && MIN_DELIVERY_FEE > 0 ? MIN_DELIVERY_FEE : 25;
  const safeFee = Math.max(deliveryNum, minFee);
  const safeTotal = Math.max(0, Math.round((subtotalNum + safeFee - discountNum) * 100) / 100);
 
@@ -417,6 +417,50 @@ app.post('/v1/admin/finance/settle', auth, requireRole('admin'), async (req, res
  [drv.id, drv.name, drv.wallet_type, drv.wallet_number, settleAmt]
  );
  res.json({ ok: true, settlement: sRes.rows[0] });
+});
+
+// حذف بيانات الاختبار المعروفة فقط — للإدارة وحدها
+const TEST_PHONES = ['01000000001', '01000000002'];
+const TEST_ORDER_IDS = ['KH-47150', 'KH-54196', 'ER-73237'];
+
+app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, res) => {
+ const client = await pool.connect();
+ try {
+ await client.query('BEGIN');
+ const usersRes = await client.query(
+ 'SELECT id FROM users WHERE phone = ANY($1) AND role <> $2',
+ [TEST_PHONES, 'admin']
+ );
+ const ids = usersRes.rows.map((r) => r.id);
+ const reports = await client.query(
+ 'DELETE FROM admin_reports WHERE order_id = ANY($1) OR driver_id = ANY($2)',
+ [TEST_ORDER_IDS, ids]
+ );
+ const orders = await client.query(
+ 'DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
+ [TEST_ORDER_IDS, ids, ids]
+ );
+ const settlements = await client.query(
+ 'DELETE FROM settlements WHERE driver_id = ANY($1)',
+ [ids]
+ );
+ const users = await client.query('DELETE FROM users WHERE id = ANY($1)', [ids]);
+ await client.query('COMMIT');
+ res.json({
+ ok: true,
+ deletedOrders: orders.rowCount,
+ deletedReports: reports.rowCount,
+ deletedSettlements: settlements.rowCount,
+ deletedUsers: users.rowCount,
+ removedPhones: TEST_PHONES,
+ removedOrderIds: TEST_ORDER_IDS
+ });
+ } catch (e) {
+ await client.query('ROLLBACK');
+ res.status(500).json({ error: 'فشل حذف بيانات الاختبار' });
+ } finally {
+ client.release();
+ }
 });
 
 app.post('/v1/coupons/validate', auth, (req, res) => {
