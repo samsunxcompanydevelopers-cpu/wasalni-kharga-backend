@@ -146,6 +146,8 @@ async function initDB() {
   eta TEXT,
   eta_min INT DEFAULT 0,
   base_fee NUMERIC DEFAULT 15,
+  fee_min NUMERIC,
+  fee_max NUMERIC,
   is_open BOOLEAN DEFAULT TRUE,
   is_featured BOOLEAN DEFAULT FALSE,
   badge TEXT,
@@ -157,6 +159,8 @@ async function initDB() {
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS address_text TEXT;
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS phones JSONB DEFAULT '[]'::jsonb;
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS menu_sheets JSONB DEFAULT '[]'::jsonb;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS fee_min NUMERIC;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS fee_max NUMERIC;
 
  CREATE TABLE IF NOT EXISTS store_items (
   id TEXT PRIMARY KEY,
@@ -278,8 +282,8 @@ async function importStores(stores) {
       if (!st || !st.id || !st.name) continue;
       await client.query(
         `INSERT INTO stores (id, name, category, district_id, image_url, maps_url, address_text, phones, menu_sheets,
-          rating, reviews, eta, eta_min, base_fee, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW())`,
+          rating, reviews, eta, eta_min, base_fee, fee_min, fee_max, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,NOW())`,
         [
           String(st.id), String(st.name), st.category || 'food', st.districtId || 'gamel',
           st.image || null, st.mapsUrl || null,
@@ -288,6 +292,8 @@ async function importStores(stores) {
           JSON.stringify(Array.isArray(st.menuSheets) ? st.menuSheets.filter(Boolean).map(String) : []),
           Number(st.rating) || 0, Number(st.reviews) || 0,
           st.eta || '', Number(st.etaMin) || 0, Number(st.baseFee) || 15,
+          (st.feeMin === 0 || Number(st.feeMin)) ? Number(st.feeMin) : null,
+          (st.feeMax === 0 || Number(st.feeMax)) ? Number(st.feeMax) : null,
           st.isOpen !== false, st.isFeatured === true, st.badge || null,
           JSON.stringify(Array.isArray(st.tags) ? st.tags : []),
           st.placeholder === true, s
@@ -365,6 +371,17 @@ async function getDistrictsMap() {
   return map;
 }
 
+// حدود رسم التوصيل لمتجر معيّن. المتجر يقدر يحدد أدنى وأقصى للرسم،
+// والحساب هنا هو المصدر الوحيد للرقم اللي بيتحفظ في الطلب وبيتعرض للعميل.
+function clampStoreFee(fee, feeMin, feeMax) {
+  let f = Number(fee) || 0;
+  const lo = (feeMin === null || feeMin === undefined || feeMin === '') ? null : Number(feeMin);
+  const hi = (feeMax === null || feeMax === undefined || feeMax === '') ? null : Number(feeMax);
+  if (lo !== null && Number.isFinite(lo)) f = Math.max(f, lo);
+  if (hi !== null && Number.isFinite(hi)) f = Math.min(f, hi);
+  return Math.round(f * 100) / 100;
+}
+
 function computeDeliveryFee(districts, fromId, toId, baseStoreFee) {
   const from = districts[fromId] || districts['gamel'] || { zone: 1, fee: 15 };
   const to = districts[toId] || from;
@@ -420,6 +437,8 @@ function shapeStore(storeRow, items) {
     eta: storeRow.eta || '',
     etaMin: Number(storeRow.eta_min || 0),
     baseFee: Number(storeRow.base_fee || 0),
+    feeMin: storeRow.fee_min === null || storeRow.fee_min === undefined ? null : Number(storeRow.fee_min),
+    feeMax: storeRow.fee_max === null || storeRow.fee_max === undefined ? null : Number(storeRow.fee_max),
     isOpen: storeRow.is_open === true,
     isFeatured: storeRow.is_featured === true,
     badge: storeRow.badge || '',
@@ -571,7 +590,8 @@ async function buildQuote({ storeId, items, toDistrictId, couponCode }) {
     lines.push({ id: dbIt.id, name: dbIt.name, cat: dbIt.section, price: price, qty: qty });
   }
   subtotal = Math.round(subtotal * 100) / 100;
-  const deliveryFee = computeDeliveryFee(districts, store.district_id, toDistrictId, store.base_fee);
+  const rawDeliveryFee = computeDeliveryFee(districts, store.district_id, toDistrictId, store.base_fee);
+  const deliveryFee = clampStoreFee(rawDeliveryFee, store.fee_min, store.fee_max);
   const code = String(couponCode || '').trim().toUpperCase();
   const coupon = COUPONS[code] || null;
   const discount = computeDiscount(coupon, deliveryFee, subtotal);

@@ -4,14 +4,14 @@
   "placeholder": false,
   "name": "كابتن روميو",
   "category": "food",
-  "districtId": "",
+  "districtId": "thanawya",
   "addressText": "الوادي الجديد الخارجة، خلف كلية التربية",
   "mapsUrl": "",
   "phones": [
    "01270271953",
    "01152622487"
   ],
-  "image": "/v1/media/store-kabten-romeo.jpg",
+  "image": "/v1/media/store-kabten-romeo-card.jpg",
   "menuSheets": [
    "/v1/media/menu-kabten-romeo-1.jpg",
    "/v1/media/menu-kabten-romeo-2.jpg"
@@ -1237,7 +1237,9 @@
     "price": 115,
     "popular": false
    }
-  ]
+  ],
+  "feeMin": 25,
+  "feeMax": 30
  },
  {
   "id": "st-1",
