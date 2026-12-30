@@ -91,6 +91,7 @@ async function initDB() {
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_state TEXT DEFAULT 'active';
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMP;
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address TEXT;
 
  CREATE TABLE IF NOT EXISTS admin_reports (
   id SERIAL PRIMARY KEY,
@@ -120,15 +121,6 @@ async function initDB() {
  CREATE TABLE IF NOT EXISTS app_meta (
   key TEXT PRIMARY KEY,
   value TEXT
- );
-
- CREATE TABLE IF NOT EXISTS districts (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  zone INT NOT NULL DEFAULT 1,
-  fee NUMERIC NOT NULL DEFAULT 15,
-  lat DOUBLE PRECISION,
-  lng DOUBLE PRECISION
  );
 
  CREATE TABLE IF NOT EXISTS stores (
@@ -161,6 +153,12 @@ async function initDB() {
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS menu_sheets JSONB DEFAULT '[]'::jsonb;
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS fee_min NUMERIC;
  ALTER TABLE stores ADD COLUMN IF NOT EXISTS fee_max NUMERIC;
+ -- v3: رسم التوصيل بقى رقم على المتجر نفسه (مفيش مناطق ولا أحياء)
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS fee NUMERIC;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS reviews_json JSONB DEFAULT '[]'::jsonb;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS gallery_json JSONB DEFAULT '[]'::jsonb;
 
  CREATE TABLE IF NOT EXISTS store_items (
   id TEXT PRIMARY KEY,
@@ -198,7 +196,6 @@ async function initDB() {
     }
   }
 
-  await seedDistricts();
   await syncStoresFromFile();
 }
 
@@ -216,20 +213,6 @@ function readDataFile(name) {
     console.error('Failed to read data/' + name + ':', e.message);
     return null;
   }
-}
-
-async function seedDistricts() {
-  const list = readDataFile('districts.json');
-  if (!Array.isArray(list) || !list.length) return;
-  const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM districts');
-  if (rows[0].cnt > 0) return;
-  for (const d of list) {
-    await pool.query(
-      'INSERT INTO districts (id, name, zone, fee, lat, lng) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING',
-      [d.id, d.name, d.zone || 1, d.fee || 15, d.lat || null, d.lng || null]
-    );
-  }
-  console.log('Seeded ' + list.length + ' districts');
 }
 
 /* بيانات المتاجر مصدرها ملف stores.json في الريبو.
@@ -282,18 +265,24 @@ async function importStores(stores) {
       if (!st || !st.id || !st.name) continue;
       await client.query(
         `INSERT INTO stores (id, name, category, district_id, image_url, maps_url, address_text, phones, menu_sheets,
-          rating, reviews, eta, eta_min, base_fee, fee_min, fee_max, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,NOW())`,
+          rating, reviews, eta, eta_min, base_fee, fee_min, fee_max, fee, lat, lng, reviews_json, gallery_json,
+          is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,NOW())`,
         [
-          String(st.id), String(st.name), st.category || 'food', st.districtId || 'gamel',
+          String(st.id), String(st.name), st.category || 'food', '',
           st.image || null, st.mapsUrl || null,
           st.addressText || null,
           JSON.stringify(Array.isArray(st.phones) ? st.phones.filter(Boolean).map(String) : []),
           JSON.stringify(Array.isArray(st.menuSheets) ? st.menuSheets.filter(Boolean).map(String) : []),
           Number(st.rating) || 0, Number(st.reviews) || 0,
-          st.eta || '', Number(st.etaMin) || 0, Number(st.baseFee) || 15,
+          st.eta || '', Number(st.etaMin) || 0, Number(st.baseFee) || 0,
           (st.feeMin === 0 || Number(st.feeMin)) ? Number(st.feeMin) : null,
           (st.feeMax === 0 || Number(st.feeMax)) ? Number(st.feeMax) : null,
+          (st.fee === 0 || Number(st.fee)) ? Number(st.fee) : null,
+          Number.isFinite(Number(st.lat)) && st.lat !== null && st.lat !== '' ? Number(st.lat) : null,
+          Number.isFinite(Number(st.lng)) && st.lng !== null && st.lng !== '' ? Number(st.lng) : null,
+          JSON.stringify(Array.isArray(st.reviewsList) ? st.reviewsList : []),
+          JSON.stringify(Array.isArray(st.gallery) ? st.gallery : []),
           st.isOpen !== false, st.isFeatured === true, st.badge || null,
           JSON.stringify(Array.isArray(st.tags) ? st.tags : []),
           st.placeholder === true, s
@@ -361,16 +350,6 @@ const COUPONS = {
   WAHA20: { code: 'WAHA20', type: 'flat', value: 20, minSubtotal: 100, label: 'خصم 20 ج.م للطلبات فوق 100 ج.م' }
 };
 
-let districtsCache = null;
-async function getDistrictsMap() {
-  if (districtsCache) return districtsCache;
-  const { rows } = await pool.query('SELECT * FROM districts');
-  const map = {};
-  rows.forEach(r => { map[r.id] = { id: r.id, name: r.name, zone: Number(r.zone), fee: Number(r.fee) }; });
-  districtsCache = map;
-  return map;
-}
-
 // حدود رسم التوصيل لمتجر معيّن. المتجر يقدر يحدد أدنى وأقصى للرسم،
 // والحساب هنا هو المصدر الوحيد للرقم اللي بيتحفظ في الطلب وبيتعرض للعميل.
 function clampStoreFee(fee, feeMin, feeMax) {
@@ -380,14 +359,6 @@ function clampStoreFee(fee, feeMin, feeMax) {
   if (lo !== null && Number.isFinite(lo)) f = Math.max(f, lo);
   if (hi !== null && Number.isFinite(hi)) f = Math.min(f, hi);
   return Math.round(f * 100) / 100;
-}
-
-function computeDeliveryFee(districts, fromId, toId, baseStoreFee) {
-  const from = districts[fromId] || districts['gamel'] || { zone: 1, fee: 15 };
-  const to = districts[toId] || from;
-  const zoneDiff = Math.abs(Number(from.zone) - Number(to.zone));
-  const base = Math.max(MIN_DELIVERY_FEE, Number(baseStoreFee) || 0, Number(to.fee) || 0);
-  return Math.round((base + zoneDiff * 5) * 100) / 100;
 }
 
 function computeDiscount(coupon, deliveryFee, subtotal) {
@@ -418,7 +389,6 @@ function shapeStore(storeRow, items) {
     id: storeRow.id,
     name: storeRow.name,
     category: storeRow.category,
-    districtId: storeRow.district_id,
     image: storeRow.image_url || '',
     mapsUrl: storeRow.maps_url || '',
     addressText: storeRow.address_text || '',
@@ -437,6 +407,19 @@ function shapeStore(storeRow, items) {
     eta: storeRow.eta || '',
     etaMin: Number(storeRow.eta_min || 0),
     baseFee: Number(storeRow.base_fee || 0),
+    fee: storeRow.fee === null || storeRow.fee === undefined ? null : Number(storeRow.fee),
+    lat: storeRow.lat === null || storeRow.lat === undefined ? null : Number(storeRow.lat),
+    lng: storeRow.lng === null || storeRow.lng === undefined ? null : Number(storeRow.lng),
+    gallery: (function () {
+      let gl = storeRow.gallery_json;
+      if (typeof gl === 'string') { try { gl = JSON.parse(gl); } catch (e) { gl = []; } }
+      return Array.isArray(gl) ? gl.map(String) : [];
+    })(),
+    reviewsList: (function () {
+      let rv = storeRow.reviews_json;
+      if (typeof rv === 'string') { try { rv = JSON.parse(rv); } catch (e) { rv = []; } }
+      return Array.isArray(rv) ? rv : [];
+    })(),
     feeMin: storeRow.fee_min === null || storeRow.fee_min === undefined ? null : Number(storeRow.fee_min),
     feeMax: storeRow.fee_max === null || storeRow.fee_max === undefined ? null : Number(storeRow.fee_max),
     isOpen: storeRow.is_open === true,
@@ -545,8 +528,7 @@ app.get('/v1/stores/:id/items', async (req, res) => {
 /* =========================================================================
    عرض السعر — السيرفر هو اللي بيحسب كل الأرقام من أسعار قاعدة البيانات
    ========================================================================= */
-async function buildQuote({ storeId, items, toDistrictId, couponCode }) {
-  const districts = await getDistrictsMap();
+async function buildQuote({ storeId, items, couponCode }) {
   const sRes = await pool.query('SELECT * FROM stores WHERE id=$1', [storeId]);
   if (!sRes.rows.length) {
     const err = new Error('المتجر غير موجود');
@@ -590,8 +572,9 @@ async function buildQuote({ storeId, items, toDistrictId, couponCode }) {
     lines.push({ id: dbIt.id, name: dbIt.name, cat: dbIt.section, price: price, qty: qty });
   }
   subtotal = Math.round(subtotal * 100) / 100;
-  const rawDeliveryFee = computeDeliveryFee(districts, store.district_id, toDistrictId, store.base_fee);
-  const deliveryFee = clampStoreFee(rawDeliveryFee, store.fee_min, store.fee_max);
+  // رسم التوصيل رقم على المتجر نفسه. لو المتجر ملوش رقم بنستخدم الحد الأدنى العام.
+  const storeFee = (store.fee === null || store.fee === undefined) ? 0 : Number(store.fee);
+  const deliveryFee = clampStoreFee(storeFee > 0 ? storeFee : MIN_DELIVERY_FEE, store.fee_min, store.fee_max);
   const code = String(couponCode || '').trim().toUpperCase();
   const coupon = COUPONS[code] || null;
   const discount = computeDiscount(coupon, deliveryFee, subtotal);
@@ -599,8 +582,7 @@ async function buildQuote({ storeId, items, toDistrictId, couponCode }) {
   return {
     storeId: store.id,
     storeName: store.name,
-    fromDistrictId: store.district_id,
-    toDistrictId: toDistrictId,
+    storeAddress: store.address_text || '',
     items: lines,
     subtotal: subtotal,
     deliveryFee: deliveryFee,
@@ -615,7 +597,6 @@ app.post('/v1/orders/quote', auth, async (req, res) => {
     const q = await buildQuote({
       storeId: req.body.storeId,
       items: req.body.items,
-      toDistrictId: req.body.toDistrictId,
       couponCode: req.body.couponCode
     });
     res.json(q);
@@ -699,7 +680,7 @@ async function createOrder(req, res, type) {
   const dropLat = (dropLatNum !== null && Math.abs(dropLatNum) <= 90) ? dropLatNum : null;
   const dropLng = (dropLngNum !== null && Math.abs(dropLngNum) <= 180) ? dropLngNum : null;
 
-  let storeName, fromDistrictId, toDistrictId, itemsJson, subtotal, deliveryFee, discount, total, storeId;
+  let storeName, storeAddress, deliveryAddress, itemsJson, subtotal, deliveryFee, discount, total, storeId;
 
   try {
     if (type === 'store') {
@@ -707,29 +688,27 @@ async function createOrder(req, res, type) {
       const quote = await buildQuote({
         storeId: b.storeId,
         items: b.items,
-        toDistrictId: b.toDistrictId,
         couponCode: b.couponCode
       });
       storeName = quote.storeName;
       storeId = quote.storeId;
-      fromDistrictId = quote.fromDistrictId;
-      toDistrictId = quote.toDistrictId;
+      storeAddress = quote.storeAddress || '';
+      deliveryAddress = String(b.addressText || '').slice(0, 400);
       itemsJson = quote.items;
       subtotal = quote.subtotal;
       deliveryFee = quote.deliveryFee;
       discount = quote.discount;
       total = quote.total;
     } else {
-      const districts = await getDistrictsMap();
-      fromDistrictId = String(b.fromDistrictId || 'gamel');
-      toDistrictId = String(b.toDistrictId || 'marwa');
+      storeAddress = String(b.fromAddress || '').slice(0, 400);
+      deliveryAddress = String(b.toAddress || '').slice(0, 400);
       const budget = parseMoney(b.budget !== undefined ? b.budget : b.subtotal);
       if (!Number.isFinite(budget) || budget < 0) return res.status(400).json({ error: 'قيمة المشتريات غير صحيحة' });
       storeName = 'مشوار خاص / طرد سريع';
       storeId = null;
       itemsJson = [{ id: 'errand', name: String(b.description || 'مشوار خاص').slice(0, 300), qty: 1, price: budget }];
       subtotal = Math.round(budget * 100) / 100;
-      deliveryFee = computeDeliveryFee(districts, fromDistrictId, toDistrictId, 20);
+      deliveryFee = clampStoreFee(MIN_DELIVERY_FEE, null, null);
       discount = 0;
       total = Math.max(0, Math.round((subtotal + deliveryFee) * 100) / 100);
     }
@@ -743,20 +722,20 @@ async function createOrder(req, res, type) {
     const orderId = await nextOrderId(client, type === 'errand' ? 'ER-' : 'KH-');
     const ins = await client.query(
       `INSERT INTO orders (
-   id, type, customer_id, driver_id, store_id, store_name, from_district_id, to_district_id,
+   id, type, customer_id, driver_id, store_id, store_name, from_district_id, to_district_id, delivery_address,
    items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes,
    dropoff_lat, dropoff_lng, status_step, dispatch_status, order_state
-  ) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,'waiting','active')
+  ) VALUES ($1,$2,$3,NULL,$4,$5,'','',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,0,'waiting','active')
   RETURNING *`,
       [
-        orderId, type, req.user.id, storeId, storeName, fromDistrictId, toDistrictId,
+        orderId, type, req.user.id, storeId, storeName, deliveryAddress,
         JSON.stringify(itemsJson || []), subtotal, deliveryFee, discount, total,
         b.paymentMethod || 'cash', b.receiverPhone || null, b.notes || null,
         dropLat, dropLng
       ]
     );
     // الطلب بيوصل للكباتن المتاحين، ومحدش بياخده من غير ما يقبله
-    const offered = await offerOrderToDrivers(client, orderId, fromDistrictId, []);
+    const offered = await offerOrderToDrivers(client, orderId, '', []);
     await client.query('COMMIT');
     const presented = (await attachDispatch([ins.rows[0]]))[0];
     res.status(201).json({ order: presented, dispatch: { status: presented.dispatch_status, offeredTo: offered } });
@@ -1003,7 +982,7 @@ app.post('/v1/orders/:id/reject', auth, requireRole('driver'), async (req, res) 
           [order.id]
         );
         const exclude = rejRes.rows.map(r => r.driver_id);
-        const offered = await offerOrderToDrivers(client, order.id, order.from_district_id, exclude);
+        const offered = await offerOrderToDrivers(client, order.id, '', exclude);
         dispatchStatus = offered > 0 ? 'offered' : 'waiting';
       }
     }
@@ -1138,13 +1117,10 @@ app.get('/v1/drivers', auth, requireRole('admin'), async (req, res) => {
 
 // من غير أرقام هواتف — الرقم بيظهر للعميل بس بعد ما الكابتن يقبل طلبه
 app.get('/v1/drivers/available', auth, async (req, res) => {
-  const district = String(req.query.district || '').trim();
   const { rows } = await pool.query(
-    `SELECT id, name, vehicle, preferred_district, completed_trips
+    `SELECT id, name, vehicle, completed_trips
  FROM users WHERE role='driver' AND availability_status='available'
- ORDER BY (CASE WHEN $1 <> '' AND preferred_district = $1 THEN 0 ELSE 1 END) ASC,
- completed_trips DESC, id ASC`,
-    [district]
+ ORDER BY completed_trips DESC, id ASC`
   );
   res.json(rows);
 });
@@ -1191,7 +1167,7 @@ app.post('/v1/admin/dispatch', auth, requireRole('admin'), async (req, res) => {
       "UPDATE orders SET driver_id=NULL, dispatch_status='waiting' WHERE id=$1",
       [orderId]
     );
-    const offered = await offerOrderToDrivers(client, orderId, order.from_district_id, []);
+    const offered = await offerOrderToDrivers(client, orderId, '', []);
     await client.query('COMMIT');
     res.json({ ok: true, assigned: false, offeredTo: offered });
   } catch (e) {
@@ -1243,7 +1219,6 @@ app.post('/v1/admin/stores/import', auth, requireRole('admin'), async (req, res)
   if (!stores || !stores.length) return res.status(400).json({ error: 'ابعت مصفوفة stores فيها متجر واحد على الأقل' });
   try {
     const counts = await importStores(stores);
-    districtsCache = null;
     res.json({ ok: true, stores: counts.stores, items: counts.items, placeholder: stores.filter(s => s && s.placeholder === true).length });
   } catch (e) {
     res.status(500).json({ error: 'تعذر تحميل بيانات المتاجر' });
