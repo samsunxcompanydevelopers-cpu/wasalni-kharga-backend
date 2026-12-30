@@ -4,6 +4,7 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { Pool } = require('pg');
 
@@ -108,6 +109,11 @@ async function initDB() {
   created_at TIMESTAMP DEFAULT NOW()
  );
 
+ CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+ );
+
  CREATE TABLE IF NOT EXISTS districts (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -175,7 +181,7 @@ async function initDB() {
   }
 
   await seedDistricts();
-  await seedStoresIfEmpty();
+  await syncStoresFromFile();
 }
 
 /* =========================================================================
@@ -208,13 +214,40 @@ async function seedDistricts() {
   console.log('Seeded ' + list.length + ' districts');
 }
 
-async function seedStoresIfEmpty() {
-  const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM stores');
-  if (rows[0].cnt > 0) return;
+/* بيانات المتاجر مصدرها ملف stores.json في الريبو.
+   الملف بيتزامن مع قاعدة البيانات عند أي تشغيل: لو بصمة الملف اتغيرت (يعني حد عدّل
+   بيانات المتاجر) بيتحمّل الجديد مكان القديم. لو الملف زي ما هو مفيش أي تغيير،
+   فأي بيانات اتحملت من مسار الإدارة مش بتتمسح مع إعادة التشغيل.
+   كده تحميل بيانات المتاجر الحقيقية = تعديل ملف بيانات + نشر، من غير أي كود جديد. */
+function storesFileHash(list) {
+  return crypto.createHash('sha256').update(JSON.stringify(list)).digest('hex');
+}
+
+async function syncStoresFromFile() {
   const list = readDataFile('stores.json');
   if (!Array.isArray(list) || !list.length) return;
-  await importStores(list);
-  console.log('Seeded ' + list.length + ' placeholder stores from data/stores.json');
+  const hash = storesFileHash(list);
+  const meta = await pool.query("SELECT value FROM app_meta WHERE key='stores_seed_hash'");
+  const countRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM stores');
+  const existing = countRes.rows[0].cnt;
+
+  if (!meta.rows.length) {
+    if (existing > 0) {
+      // الجدول متحمّل قبل كده: بنسجل بصمة الملف الحالي من غير ما نغيّر أي بيانات
+      await pool.query("INSERT INTO app_meta (key, value) VALUES ('stores_seed_hash', $1) ON CONFLICT (key) DO UPDATE SET value=$1", [hash]);
+      return;
+    }
+    const counts = await importStores(list);
+    await pool.query("INSERT INTO app_meta (key, value) VALUES ('stores_seed_hash', $1) ON CONFLICT (key) DO UPDATE SET value=$1", [hash]);
+    console.log('Seeded ' + counts.stores + ' stores from stores.json');
+    return;
+  }
+
+  if (meta.rows[0].value === hash) return;
+
+  const counts = await importStores(list);
+  await pool.query("UPDATE app_meta SET value=$1 WHERE key='stores_seed_hash'", [hash]);
+  console.log('Stores data changed in stores.json — reloaded ' + counts.stores + ' stores / ' + counts.items + ' items');
 }
 
 /* استبدال كامل لبيانات المتاجر. المدخل بنفس شكل اللي التطبيق بيرسمه. */
