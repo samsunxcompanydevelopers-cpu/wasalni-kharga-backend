@@ -30,6 +30,9 @@ const pool = new Pool({
 const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_render';
 const DEFAULT_COMMISSION = Number(process.env.APP_COMMISSION_PCT || 20);
 const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 25);
+// v4: الكابتن هو اللي بيحدد رسم التوصيل وقت القبول، والسيرفر بيرفض أي رقم برّه المدى ده.
+const MIN_CAPTAIN_FEE = Number(process.env.MIN_CAPTAIN_FEE || 25);
+const MAX_CAPTAIN_FEE = Number(process.env.MAX_CAPTAIN_FEE || 30);
 // مدة صلاحية عرض الطلب للكابتن (بالدقايق). بعدها العرض بيتلغي والطلب يرجع "بانتظار كابتن".
 const OFFER_TTL_MINUTES = Number(process.env.OFFER_TTL_MINUTES || 10);
 const MAX_OFFERS_PER_ORDER = Number(process.env.MAX_OFFERS_PER_ORDER || 10);
@@ -184,6 +187,22 @@ async function initDB() {
   UNIQUE (order_id, driver_id)
  );
  CREATE INDEX IF NOT EXISTS order_offers_driver_idx ON order_offers(driver_id, status);
+
+ -- v4: تقييم المتاجر من جوه التطبيق. التقييم مربوط بطلب مستلم فعلاً من نفس المتجر.
+ CREATE TABLE IF NOT EXISTS store_ratings (
+  id SERIAL PRIMARY KEY,
+  store_id TEXT NOT NULL,
+  order_id TEXT NOT NULL UNIQUE,
+  customer_id INT REFERENCES users(id),
+  customer_name TEXT,
+  stars INT NOT NULL CHECK (stars BETWEEN 1 AND 5),
+  comment TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+ );
+ CREATE INDEX IF NOT EXISTS store_ratings_store_idx ON store_ratings(store_id);
+ CREATE INDEX IF NOT EXISTS store_ratings_customer_idx ON store_ratings(customer_id);
+ -- v4: الرسم اللي الكابتن اختاره وقت القبول
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS fee_set_at TIMESTAMP;
   `);
 
   if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
@@ -365,6 +384,21 @@ function clampStoreFee(fee, feeMin, feeMax) {
   return Math.round(f * 100) / 100;
 }
 
+// متوسط تقييمات التطبيق لمجموعة متاجر. منفصل تماماً عن rating/reviews المستوردين من
+// صور التقييمات، عشان الرقمين مش بيتخلطوا في متوسط واحد.
+async function ratingsByStore(storeIds) {
+  const out = {};
+  const ids = (Array.isArray(storeIds) ? storeIds : []).filter(Boolean);
+  if (!ids.length) return out;
+  const { rows } = await pool.query(
+    `SELECT store_id, COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric, 1) AS avg
+     FROM store_ratings WHERE store_id = ANY($1) GROUP BY store_id`,
+    [ids]
+  );
+  rows.forEach(r => { out[r.store_id] = { count: Number(r.cnt || 0), avg: Number(r.avg || 0) }; });
+  return out;
+}
+
 function computeDiscount(coupon, deliveryFee, subtotal) {
   if (!coupon) return 0;
   if (coupon.type === 'delivery_pct') return Math.round(deliveryFee * (coupon.value / 100));
@@ -439,7 +473,7 @@ function shapeStore(storeRow, items) {
 /* =========================================================================
    الصحة والتسجيل
    ========================================================================= */
-app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 3 }));
+app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 4 }));
 
 app.post('/v1/auth/register', async (req, res) => {
   try {
@@ -509,6 +543,8 @@ app.get('/v1/stores', async (req, res) => {
       byStore[it.store_id].push(it);
     });
     const out = storesRes.rows.map(s => shapeStore(s, byStore[s.id] || []));
+    const inApp = await ratingsByStore(out.map(s => s.id));
+    out.forEach(s => { s.ratingInApp = inApp[s.id] || { count: 0, avg: 0 }; });
     res.json(out);
   } catch (e) {
     res.status(500).json({ error: 'تعذر تحميل المتاجر' });
@@ -523,9 +559,127 @@ app.get('/v1/stores/:id/items', async (req, res) => {
       'SELECT * FROM store_items WHERE store_id=$1 AND is_available = TRUE ORDER BY sort_order ASC, name ASC',
       [req.params.id]
     );
-    res.json(shapeStore(sRes.rows[0], itemsRes.rows));
+    const shaped = shapeStore(sRes.rows[0], itemsRes.rows);
+    const inApp = await ratingsByStore([shaped.id]);
+    shaped.ratingInApp = inApp[shaped.id] || { count: 0, avg: 0 };
+    res.json(shaped);
   } catch (e) {
     res.status(500).json({ error: 'تعذر تحميل المنيو' });
+  }
+});
+
+/* =========================================================================
+   تقييمات المتاجر من جوه التطبيق (v4)
+   الشرط الأساسي: العميل يكون استلم طلب فعلاً من المتجر ده من التطبيق.
+   الشرط ده بيتفرض هنا على السيرفر، مش في الواجهة.
+   ========================================================================= */
+app.get('/v1/stores/:id/ratings', async (req, res) => {
+  try {
+    const sRes = await pool.query('SELECT id FROM stores WHERE id=$1', [req.params.id]);
+    if (!sRes.rows.length) return res.status(404).json({ error: 'المتجر غير موجود' });
+    const agg = await pool.query(
+      'SELECT COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric, 1) AS avg FROM store_ratings WHERE store_id=$1',
+      [req.params.id]
+    );
+    const list = await pool.query(
+      `SELECT customer_name, stars, comment, created_at FROM store_ratings
+       WHERE store_id=$1 ORDER BY created_at DESC LIMIT 30`,
+      [req.params.id]
+    );
+    res.json({
+      storeId: req.params.id,
+      count: Number(agg.rows[0].cnt || 0),
+      avg: Number(agg.rows[0].avg || 0),
+      list: list.rows.map(r => ({
+        name: r.customer_name || 'عميل',
+        stars: Number(r.stars),
+        text: r.comment || '',
+        at: r.created_at
+      }))
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل التقييمات' });
+  }
+});
+
+// هل العميل ده عنده طلب مستلم من المتجر ومش قيّمه لسه؟
+app.get('/v1/stores/:id/rating-eligibility', auth, async (req, res) => {
+  try {
+    if (req.user.role !== 'customer') return res.status(403).json({ error: 'التقييم متاح لحساب عميل فقط' });
+    const delivered = await pool.query(
+      `SELECT id FROM orders
+       WHERE customer_id=$1 AND store_id=$2 AND type='store'
+         AND status_step=3 AND order_state='active'
+       ORDER BY created_at DESC`,
+      [req.user.id, req.params.id]
+    );
+    const mine = await pool.query(
+      'SELECT order_id, stars, comment FROM store_ratings WHERE customer_id=$1 AND store_id=$2',
+      [req.user.id, req.params.id]
+    );
+    const rated = new Set(mine.rows.map(r => r.order_id));
+    const pending = delivered.rows.find(r => !rated.has(r.id));
+    res.json({
+      storeId: req.params.id,
+      eligible: !!pending,
+      orderId: pending ? pending.id : null,
+      deliveredCount: delivered.rows.length,
+      ratedCount: mine.rows.length,
+      myRatings: mine.rows
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر التحقق من التقييم' });
+  }
+});
+
+app.post('/v1/stores/:id/ratings', auth, async (req, res) => {
+  try {
+    if (req.user.role !== 'customer') return res.status(403).json({ error: 'التقييم متاح لحساب عميل فقط' });
+    const stars = Math.round(Number(req.body && req.body.stars));
+    if (!Number.isFinite(stars) || stars < 1 || stars > 5) {
+      return res.status(400).json({ error: 'اختار تقييم من نجمة لخمس نجوم' });
+    }
+    const comment = String((req.body && req.body.comment) || '').trim().slice(0, 500);
+    const wantedOrder = String((req.body && req.body.orderId) || '').trim();
+
+    const sRes = await pool.query('SELECT id FROM stores WHERE id=$1', [req.params.id]);
+    if (!sRes.rows.length) return res.status(404).json({ error: 'المتجر غير موجود' });
+
+    // الطلب لازم يكون بتاع العميل ده، من المتجر ده، ومستلم فعلاً
+    const params = [req.user.id, req.params.id];
+    let q = `SELECT id FROM orders
+             WHERE customer_id=$1 AND store_id=$2 AND type='store'
+               AND status_step=3 AND order_state='active'`;
+    if (wantedOrder) { params.push(wantedOrder); q += ' AND id=$3'; }
+    q += ' ORDER BY created_at DESC LIMIT 1';
+    const ordRes = await pool.query(q, params);
+    if (!ordRes.rows.length) {
+      return res.status(403).json({ error: 'التقييم متاح بس بعد ما تستلم طلب من المتجر ده' });
+    }
+    const orderId = ordRes.rows[0].id;
+
+    const ins = await pool.query(
+      `INSERT INTO store_ratings (store_id, order_id, customer_id, customer_name, stars, comment)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (order_id) DO UPDATE
+         SET stars=EXCLUDED.stars, comment=EXCLUDED.comment, created_at=NOW()
+       RETURNING id, stars, comment`,
+      [req.params.id, orderId, req.user.id, req.user.name || 'عميل', stars, comment || null]
+    );
+    const agg = await pool.query(
+      'SELECT COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric, 1) AS avg FROM store_ratings WHERE store_id=$1',
+      [req.params.id]
+    );
+    res.status(201).json({
+      ok: true,
+      ratingId: ins.rows[0].id,
+      orderId: orderId,
+      stars: Number(ins.rows[0].stars),
+      count: Number(agg.rows[0].cnt || 0),
+      avg: Number(agg.rows[0].avg || 0)
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر حفظ التقييم' });
   }
 });
 
@@ -895,6 +1049,16 @@ app.get('/v1/driver/offers', auth, requireRole('driver'), async (req, res) => {
 });
 
 app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) => {
+  // v4: الكابتن بيحدد رسم التوصيل وقت القبول. السيرفر بيرفض أي رقم برّه 25-30.
+  const rawFee = (req.body && req.body.fee !== undefined && req.body.fee !== null && req.body.fee !== '')
+    ? Number(req.body.fee) : NaN;
+  if (!Number.isFinite(rawFee)) {
+    return res.status(400).json({ error: 'حدد رسم التوصيل اللي هتاخده الأول (من ' + MIN_CAPTAIN_FEE + ' لـ ' + MAX_CAPTAIN_FEE + ' جنيه)' });
+  }
+  if (rawFee < MIN_CAPTAIN_FEE || rawFee > MAX_CAPTAIN_FEE) {
+    return res.status(400).json({ error: 'رسم التوصيل لازم يكون بين ' + MIN_CAPTAIN_FEE + ' و ' + MAX_CAPTAIN_FEE + ' جنيه' });
+  }
+  const chosenFee = Math.round(rawFee * 100) / 100;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -927,9 +1091,12 @@ app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) 
       await client.query('COMMIT');
       return res.status(409).json({ error: 'انتهت صلاحية العرض — استنى الطلب الجاي' });
     }
+    // الرسم اللي الكابتن اختاره هو اللي بيتحفظ، والإجمالي بيتحسب تاني على أساسه
+    const newTotal = Math.max(0, Math.round((Number(order.subtotal || 0) + chosenFee - Number(order.discount || 0)) * 100) / 100);
     await client.query(
-      `UPDATE orders SET driver_id=$1, dispatch_status='accepted', accepted_at=NOW() WHERE id=$2`,
-      [req.user.id, order.id]
+      `UPDATE orders SET driver_id=$1, dispatch_status='accepted', accepted_at=NOW(),
+         delivery_fee=$2, total=$3, fee_set_at=NOW() WHERE id=$4`,
+      [req.user.id, chosenFee, newTotal, order.id]
     );
     await client.query("UPDATE order_offers SET status='accepted', responded_at=NOW() WHERE id=$1", [offer.id]);
     await client.query(
