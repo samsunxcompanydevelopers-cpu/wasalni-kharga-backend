@@ -1506,6 +1506,10 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       'DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
       [orderIds, ids, ids]
     );
+    const ratings = await client.query(
+      'DELETE FROM store_ratings WHERE customer_id = ANY($1) OR order_id = ANY($2)',
+      [ids, orderIds]
+    );
     const settlements = await client.query(
       'DELETE FROM settlements WHERE driver_id = ANY($1)',
       [ids]
@@ -1517,6 +1521,7 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       deletedOrders: orders.rowCount,
       deletedOffers: offers.rowCount,
       deletedReports: reports.rowCount,
+      deletedRatings: ratings.rowCount,
       deletedSettlements: settlements.rowCount,
       deletedUsers: users.rowCount,
       removedPhones: phones,
