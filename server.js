@@ -95,18 +95,6 @@ async function initDB() {
  );
  `);
 
- // تنضيف بيانات التحقق من الإصدار 2 (آمن لو اتكرر، بعد إنشاء الجداول)
- try {
- const r1 = await pool.query("DELETE FROM admin_reports WHERE order_id = 'KH-68834'");
- const r2 = await pool.query("DELETE FROM orders WHERE id = 'KH-68834'");
- const r3 = await pool.query("DELETE FROM users WHERE phone IN ('01000000001','01000000002') AND role <> 'admin'");
- const c1 = await pool.query("SELECT count(*)::int AS n FROM orders WHERE id = 'KH-68834'");
- const c2 = await pool.query("SELECT count(*)::int AS n FROM users WHERE phone IN ('01000000001','01000000002')");
- console.log('v2-testdata-cleanup', JSON.stringify({ reportsDeleted: r1.rowCount, ordersDeleted: r2.rowCount, usersDeleted: r3.rowCount, ordersLeft: c1.rows[0].n, usersLeft: c2.rows[0].n }));
- } catch (e) {
- console.error('v2-testdata-cleanup failed', e.message);
- }
-
  if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
  const exists = await pool.query('SELECT id FROM users WHERE phone=$1', [process.env.ADMIN_PHONE]);
  if (!exists.rows.length) {
@@ -480,7 +468,7 @@ app.post('/v1/admin/finance/settle', auth, requireRole('admin'), async (req, res
 
 // حذف بيانات الاختبار المعروفة فقط — للإدارة وحدها
 const TEST_PHONES = ['01000000001', '01000000002'];
-const TEST_ORDER_IDS = ['KH-47150', 'KH-54196', 'ER-73237'];
+const TEST_ORDER_IDS = ['KH-47150', 'KH-54196', 'ER-73237', 'KH-68834'];
 
 app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, res) => {
  const client = await pool.connect();
