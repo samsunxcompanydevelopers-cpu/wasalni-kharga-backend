@@ -11,6 +11,14 @@ const { Pool } = require('pg');
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
+// صور المتاجر والمنيو من الريبو نفسه، عشان بيانات المتاجر تفضل نصوص بس.
+// بقتصر على امتدادات الصور، ومفيش أي وصول لأي ملف تاني في الريبو.
+function imagesOnly(req, res, next) {
+  if (!/\.(jpe?g|png|webp)$/i.test(req.path)) return res.status(404).json({ error: 'غير موجود' });
+  next();
+}
+app.use('/v1/media', imagesOnly, express.static(path.join(__dirname, 'media'), { maxAge: '7d' }));
+app.use('/v1/media', imagesOnly, express.static(__dirname, { maxAge: '7d', index: false, dotfiles: 'deny' }));
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -130,6 +138,9 @@ async function initDB() {
   district_id TEXT NOT NULL DEFAULT 'gamel',
   image_url TEXT,
   maps_url TEXT,
+  address_text TEXT,
+  phones JSONB DEFAULT '[]'::jsonb,
+  menu_sheets JSONB DEFAULT '[]'::jsonb,
   rating NUMERIC DEFAULT 0,
   reviews INT DEFAULT 0,
   eta TEXT,
@@ -143,6 +154,9 @@ async function initDB() {
   sort_order INT DEFAULT 0,
   updated_at TIMESTAMP DEFAULT NOW()
  );
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS address_text TEXT;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS phones JSONB DEFAULT '[]'::jsonb;
+ ALTER TABLE stores ADD COLUMN IF NOT EXISTS menu_sheets JSONB DEFAULT '[]'::jsonb;
 
  CREATE TABLE IF NOT EXISTS store_items (
   id TEXT PRIMARY KEY,
@@ -263,12 +277,15 @@ async function importStores(stores) {
       const st = stores[s];
       if (!st || !st.id || !st.name) continue;
       await client.query(
-        `INSERT INTO stores (id, name, category, district_id, image_url, maps_url, rating, reviews,
-          eta, eta_min, base_fee, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW())`,
+        `INSERT INTO stores (id, name, category, district_id, image_url, maps_url, address_text, phones, menu_sheets,
+          rating, reviews, eta, eta_min, base_fee, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW())`,
         [
           String(st.id), String(st.name), st.category || 'food', st.districtId || 'gamel',
           st.image || null, st.mapsUrl || null,
+          st.addressText || null,
+          JSON.stringify(Array.isArray(st.phones) ? st.phones.filter(Boolean).map(String) : []),
+          JSON.stringify(Array.isArray(st.menuSheets) ? st.menuSheets.filter(Boolean).map(String) : []),
           Number(st.rating) || 0, Number(st.reviews) || 0,
           st.eta || '', Number(st.etaMin) || 0, Number(st.baseFee) || 15,
           st.isOpen !== false, st.isFeatured === true, st.badge || null,
@@ -387,6 +404,17 @@ function shapeStore(storeRow, items) {
     districtId: storeRow.district_id,
     image: storeRow.image_url || '',
     mapsUrl: storeRow.maps_url || '',
+    addressText: storeRow.address_text || '',
+    menuSheets: (function () {
+      let ms = storeRow.menu_sheets;
+      if (typeof ms === 'string') { try { ms = JSON.parse(ms); } catch (e) { ms = []; } }
+      return Array.isArray(ms) ? ms.map(String) : [];
+    })(),
+    phones: (function () {
+      let ph = storeRow.phones;
+      if (typeof ph === 'string') { try { ph = JSON.parse(ph); } catch (e) { ph = []; } }
+      return Array.isArray(ph) ? ph.map(String) : [];
+    })(),
     rating: Number(storeRow.rating || 0),
     reviews: Number(storeRow.reviews || 0),
     eta: storeRow.eta || '',
