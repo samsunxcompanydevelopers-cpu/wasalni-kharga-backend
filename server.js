@@ -33,8 +33,11 @@ const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_render';
 const DEFAULT_COMMISSION = Number(process.env.APP_COMMISSION_PCT || 20);
 const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 25);
 // v4: الكابتن هو اللي بيحدد رسم التوصيل وقت القبول، والسيرفر بيرفض أي رقم برّه المدى ده.
-const MIN_CAPTAIN_FEE = Number(process.env.MIN_CAPTAIN_FEE || 25);
+// الحد الأدنى بقى 30، والسقف إعداد (مش محبوس على رقم في الكود).
+const MIN_CAPTAIN_FEE = Number(process.env.MIN_CAPTAIN_FEE || 30);
 const MAX_CAPTAIN_FEE = Number(process.env.MAX_CAPTAIN_FEE || 30);
+// نصيب التطبيق من رسم التوصيل. الرقم إعداد للإدارة، والتطبيق بيعرضه كتنبيه بس.
+const CAPTAIN_CUT_NOTE = process.env.CAPTAIN_CUT_NOTE || '';
 // مدة صلاحية عرض الطلب للكابتن (بالدقايق). بعدها العرض بيتلغي والطلب يرجع "بانتظار كابتن".
 const OFFER_TTL_MINUTES = Number(process.env.OFFER_TTL_MINUTES || 10);
 const MAX_OFFERS_PER_ORDER = Number(process.env.MAX_OFFERS_PER_ORDER || 10);
@@ -478,6 +481,17 @@ function shapeStore(storeRow, items) {
    الصحة والتسجيل
    ========================================================================= */
 app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 4 }));
+
+// إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
+// التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
+app.get('/v1/config', (req, res) => {
+  res.json({
+    deliveryFeeMin: MIN_CAPTAIN_FEE,
+    deliveryFeeMax: MAX_CAPTAIN_FEE,
+    commissionPct: DEFAULT_COMMISSION,
+    captainCutNote: CAPTAIN_CUT_NOTE || null
+  });
+});
 
 app.post('/v1/auth/register', async (req, res) => {
   try {
