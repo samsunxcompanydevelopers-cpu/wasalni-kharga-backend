@@ -7,6 +7,8 @@ const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const { Pool } = require('pg');
+// قسم الإدارة: مسارات ومخطط خاص بتطبيق الإدارة
+const adminApi = require('./admin');
 
 const app = express();
 app.use(cors());
@@ -217,6 +219,8 @@ async function initDB() {
   }
 
   await syncStoresFromFile();
+  // مخطط الإدارة مبيوقفش السيرفر لو فشل: التطبيق الأساسي بيفضل شغال
+  try { await adminApi.initSchema(pool); } catch (e) { console.error('admin schema init failed:', e.message); }
 }
 
 /* =========================================================================
@@ -1453,6 +1457,9 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
     client.release();
   }
 });
+
+/* إدارة وصلني: /v1/admin/* — كل مسار محمي بدور admin على السيرفر */
+app.use('/v1/admin', adminApi.router(pool));
 
 const PORT = process.env.PORT || 3000;
 initDB().then(() => {
