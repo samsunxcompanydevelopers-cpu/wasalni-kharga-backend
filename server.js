@@ -494,10 +494,20 @@ app.get('/v1/config', async (req, res) => {
       feeMax = lim.max;
     }
   } catch (e) { /* fallback to env defaults */ }
+  // العمولة الحقيقية بتيجي من إعدادات الإدارة: 5 لكل 30 من رسم التوصيل افتراضياً
+  let commission = { mode: 'per_amount', value: 5, base: 30, label: '5 ج.م لكل 30 ج.م من رسم التوصيل' };
+  try {
+    const r = await adminApi.getRate(pool);
+    if (r && Number.isFinite(r.value)) commission = r;
+  } catch (e) { /* fallback to the default above */ }
+  const derivedPct = commission.mode === 'percent'
+    ? commission.value
+    : Math.round((commission.value / (commission.base || 1)) * 10000) / 100;
   res.json({
     deliveryFeeMin: feeMin,
     deliveryFeeMax: feeMax,
-    commissionPct: DEFAULT_COMMISSION,
+    commission: commission,
+    commissionPct: derivedPct,
     captainCutNote: CAPTAIN_CUT_NOTE || null
   });
 });
