@@ -429,6 +429,56 @@ function router(pool) {
     }
   });
 
+  /* ------------------------------ سجل الفلوس والأحداث ------------------------------ */
+  r.get('/money-events', async (req, res) => {
+    try {
+      const params = [];
+      let where = '1=1';
+      if (req.query.orderId) { params.push(String(req.query.orderId)); where += ' AND order_id = $' + params.length; }
+      if (req.query.from) {
+        const from = new Date(req.query.from);
+        if (!isNaN(from.getTime())) { params.push(from); where += ' AND created_at >= $' + params.length; }
+      }
+      const limit = Math.min(Number(req.query.limit) || 200, 500);
+      const { rows } = await pool.query(
+        `SELECT id, order_id, event, amount, currency, actor_role, actor_id, detail, created_at
+         FROM money_events WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ${limit}`,
+        params
+      );
+      const totals = {};
+      for (const row of rows) {
+        const key = row.event;
+        totals[key] = round2((totals[key] || 0) + Number(row.amount || 0));
+      }
+      res.json({ events: rows, totals });
+    } catch (e) {
+      console.error('money events failed:', e.message);
+      res.status(500).json({ error: 'تعذر تحميل سجل الفلوس' });
+    }
+  });
+
+  r.get('/order-events', async (req, res) => {
+    try {
+      const params = [];
+      let where = '1=1';
+      if (req.query.orderId) { params.push(String(req.query.orderId)); where += ' AND order_id = $' + params.length; }
+      if (req.query.from) {
+        const from = new Date(req.query.from);
+        if (!isNaN(from.getTime())) { params.push(from); where += ' AND created_at >= $' + params.length; }
+      }
+      const limit = Math.min(Number(req.query.limit) || 200, 500);
+      const { rows } = await pool.query(
+        `SELECT id, order_id, event, actor_role, actor_id, from_state, to_state, note, created_at
+         FROM order_events WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ${limit}`,
+        params
+      );
+      res.json({ events: rows });
+    } catch (e) {
+      console.error('order events failed:', e.message);
+      res.status(500).json({ error: 'تعذر تحميل سجل الأحداث' });
+    }
+  });
+
   /* ------------------------------ العملاء ------------------------------ */
   r.get('/customers', async (req, res) => {
     try {
