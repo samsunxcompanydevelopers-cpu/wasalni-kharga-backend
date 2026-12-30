@@ -41,6 +41,10 @@ const CAPTAIN_CUT_NOTE = process.env.CAPTAIN_CUT_NOTE || '';
 // مدة صلاحية عرض الطلب للكابتن (بالدقايق). بعدها العرض بيتلغي والطلب يرجع "بانتظار كابتن".
 const OFFER_TTL_MINUTES = Number(process.env.OFFER_TTL_MINUTES || 10);
 const MAX_OFFERS_PER_ORDER = Number(process.env.MAX_OFFERS_PER_ORDER || 10);
+// v5: التسليم من الطرفين. الكابتن بيسجل إنه وصل، والعميل هو اللي بيقفل الطلب.
+// الطلب اللي العميل مأكّدش استلامه بيفضل مفتوح وفلوسه محبوسة لحد ما الإدارة تحلّه — مفيش إغلاق تلقائي.
+const LATE_AFTER_MINUTES = Number(process.env.LATE_AFTER_MINUTES || 45);
+const UNCONFIRMED_ALERT_HOURS = Number(process.env.UNCONFIRMED_ALERT_HOURS || 12);
 
 /* =========================================================================
    تهيئة قاعدة البيانات
@@ -208,7 +212,107 @@ async function initDB() {
  CREATE INDEX IF NOT EXISTS store_ratings_customer_idx ON store_ratings(customer_id);
  -- v4: الرسم اللي الكابتن اختاره وقت القبول
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS fee_set_at TIMESTAMP;
+
+ -- v5: التسليم من الطرفين + الفلوس الصارمة
+ -- الكابتن بيسجل إنه وصل (delivery_claimed_at)، والعميل هو اللي بيقفل الطلب (customer_confirmed_at).
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_claimed_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_confirmed_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS money_state TEXT DEFAULT 'held';
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_by TEXT;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_state TEXT DEFAULT 'none';
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_note TEXT;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_locked NUMERIC;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_locked_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS late_flag BOOLEAN DEFAULT FALSE;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_request_id TEXT;
+ CREATE INDEX IF NOT EXISTS orders_customer_req_idx ON orders(customer_id, client_request_id);
+ CREATE INDEX IF NOT EXISTS orders_state_idx ON orders(order_state);
+
+ -- سجل حركة الفلوس: كل مبلغ بيتقفل أو بيتحرر أو بيترجع بيتكتب هنا، ومفيش تعديل ولا حذف.
+ CREATE TABLE IF NOT EXISTS money_events (
+  id SERIAL PRIMARY KEY,
+  order_id TEXT,
+  event TEXT NOT NULL,
+  amount NUMERIC NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'EGP',
+  actor_role TEXT,
+  actor_id INT,
+  detail JSONB DEFAULT '{}'::jsonb,
+  created_at TIMESTAMP DEFAULT NOW()
+ );
+ CREATE INDEX IF NOT EXISTS money_events_order_idx ON money_events(order_id);
+
+ -- سجل حالات الطلب: مين عمل إيه وامتى، عشان الرقابة تبقى على وقائع مش تخمين.
+ CREATE TABLE IF NOT EXISTS order_events (
+  id SERIAL PRIMARY KEY,
+  order_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  actor_role TEXT,
+  actor_id INT,
+  from_state TEXT,
+  to_state TEXT,
+  note TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+ );
+ CREATE INDEX IF NOT EXISTS order_events_order_idx ON order_events(order_id);
+
+ -- تقييم الكابتن بعد كل طلب مؤكد. طلب واحد = تقييم واحد.
+ CREATE TABLE IF NOT EXISTS captain_ratings (
+  id SERIAL PRIMARY KEY,
+  order_id TEXT NOT NULL UNIQUE,
+  driver_id INT NOT NULL REFERENCES users(id),
+  customer_id INT REFERENCES users(id),
+  customer_name TEXT,
+  stars INT NOT NULL CHECK (stars BETWEEN 1 AND 5),
+  comment TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+ );
+ CREATE INDEX IF NOT EXISTS captain_ratings_driver_idx ON captain_ratings(driver_id);
+
+ -- الشكاوى: العميل بيسجل إن الطلب مجاش أو فيه مشكلة، والإدارة بتراجعها.
+ CREATE TABLE IF NOT EXISTS complaints (
+  id SERIAL PRIMARY KEY,
+  order_id TEXT,
+  customer_id INT,
+  driver_id INT,
+  category TEXT,
+  body TEXT,
+  status TEXT DEFAULT 'open',
+  created_at TIMESTAMP DEFAULT NOW()
+ );
   `);
+
+  // v5: حارس الفلوس على مستوى قاعدة البيانات نفسها، مش الكود.
+  // أي محاولة لتغيير المبلغ بعد ما يتقفل بترفض من بوستجرس، حتى لو الطلب جاله من مسار تاني أو مكرر.
+  await pool.query(`
+    CREATE OR REPLACE FUNCTION wasalni_money_guard() RETURNS trigger AS $fn$
+    BEGIN
+      IF OLD.total_locked IS NOT NULL AND NEW.total_locked IS DISTINCT FROM OLD.total_locked THEN
+        RAISE EXCEPTION 'الطلب %: الإجمالي مقفول ومش بيتغير', OLD.id;
+      END IF;
+      IF OLD.fee_set_at IS NOT NULL AND (
+          NEW.delivery_fee IS DISTINCT FROM OLD.delivery_fee OR
+          NEW.subtotal IS DISTINCT FROM OLD.subtotal OR
+          NEW.discount IS DISTINCT FROM OLD.discount OR
+          NEW.total IS DISTINCT FROM OLD.total) THEN
+        RAISE EXCEPTION 'الطلب %: رسم التوصيل والإجمالي مقفولين بعد قبول الكابتن', OLD.id;
+      END IF;
+      IF OLD.order_state = 'completed' AND (
+          NEW.total IS DISTINCT FROM OLD.total OR
+          NEW.subtotal IS DISTINCT FROM OLD.subtotal OR
+          NEW.delivery_fee IS DISTINCT FROM OLD.delivery_fee OR
+          NEW.discount IS DISTINCT FROM OLD.discount OR
+          NEW.status_step IS DISTINCT FROM OLD.status_step OR
+          NEW.order_state IS DISTINCT FROM OLD.order_state) THEN
+        RAISE EXCEPTION 'الطلب %: مكتمل ومش بيتعدل', OLD.id;
+      END IF;
+      RETURN NEW;
+    END $fn$ LANGUAGE plpgsql;
+  `);
+  await pool.query('DROP TRIGGER IF EXISTS orders_money_guard ON orders');
+  await pool.query('CREATE TRIGGER orders_money_guard BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION wasalni_money_guard()');
 
   // حساب الإدارة ممكن يكون بنفس رقم حساب العميل: القيد بقى على (الرقم + النوع)
   try {
@@ -497,7 +601,7 @@ function shapeStore(storeRow, items) {
 /* =========================================================================
    الصحة والتسجيل
    ========================================================================= */
-app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 4 }));
+app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 5 }));
 
 // إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
 // التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
@@ -673,7 +777,7 @@ app.get('/v1/stores/:id/rating-eligibility', auth, async (req, res) => {
     const delivered = await pool.query(
       `SELECT id FROM orders
        WHERE customer_id=$1 AND store_id=$2 AND type='store'
-         AND status_step=3 AND order_state <> 'cancelled'
+         AND status_step=3 AND order_state='completed'
        ORDER BY created_at DESC`,
       [req.user.id, req.params.id]
     );
@@ -713,7 +817,7 @@ app.post('/v1/stores/:id/ratings', auth, async (req, res) => {
     const params = [req.user.id, req.params.id];
     let q = `SELECT id FROM orders
              WHERE customer_id=$1 AND store_id=$2 AND type='store'
-               AND status_step=3 AND order_state <> 'cancelled'`;
+               AND status_step=3 AND order_state='completed'`;
     if (wantedOrder) { params.push(wantedOrder); q += ' AND id=$3'; }
     q += ' ORDER BY created_at DESC LIMIT 1';
     const ordRes = await pool.query(q, params);
@@ -891,6 +995,49 @@ async function attachDispatch(rows) {
   });
 }
 
+// v5: بيانات إضافية مع كل طلب: تقييم الكابتن، تقييم العميل للطلب ده،
+// وهل يقدر يأكد الاستلام أو يقيّم أو يشتكي، وكام ساعة الطلب مستني تأكيد.
+async function enrichOrders(rows, viewer) {
+  if (!Array.isArray(rows) || !rows.length) return rows;
+  const driverIds = Array.from(new Set(rows.map(r => r.driver_id).filter(Boolean)));
+  const stats = {};
+  if (driverIds.length) {
+    const agg = await pool.query(
+      `SELECT driver_id, COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric,1) AS avg
+       FROM captain_ratings WHERE driver_id = ANY($1) GROUP BY driver_id`,
+      [driverIds]
+    );
+    agg.rows.forEach(r => { stats[r.driver_id] = { count: Number(r.cnt || 0), avg: Number(r.avg || 0) }; });
+  }
+  const orderIds = rows.map(r => r.id);
+  const mine = {};
+  const custId = (viewer && viewer.role === 'customer') ? viewer.id : null;
+  if (custId) {
+    const r = await pool.query(
+      'SELECT order_id, stars, comment FROM captain_ratings WHERE customer_id=$1 AND order_id = ANY($2)',
+      [custId, orderIds]
+    );
+    r.rows.forEach(x => { mine[x.order_id] = { stars: Number(x.stars), comment: x.comment || '' }; });
+  }
+  const now = Date.now();
+  return rows.map(r => {
+    const o = Object.assign({}, r);
+    const claimAt = r.delivery_claimed_at ? new Date(r.delivery_claimed_at).getTime() : null;
+    const state = r.order_state || 'active';
+    o.order_state = state;
+    o.driver_rating = r.driver_id ? (stats[r.driver_id] || { count: 0, avg: 0 }) : null;
+    o.captain_rating = mine[r.id] || null;
+    o.can_confirm_delivery = !!custId && state === 'awaiting_confirmation';
+    o.can_dispute = !!custId && (state === 'awaiting_confirmation' || state === 'active');
+    o.can_rate_captain = !!custId && state === 'completed' && !!r.driver_id && !mine[r.id];
+    o.unconfirmed_hours = (state === 'awaiting_confirmation' && claimAt)
+      ? Math.round(((now - claimAt) / 3600000) * 10) / 10 : 0;
+    o.needs_attention = (state === 'awaiting_confirmation' && claimAt
+      && (now - claimAt) > UNCONFIRMED_ALERT_HOURS * 3600000) || state === 'disputed';
+    return o;
+  });
+}
+
 async function nextOrderId(client, prefix) {
   for (let i = 0; i < 12; i++) {
     const id = prefix + Math.floor(10000 + Math.random() * 89999);
@@ -943,6 +1090,22 @@ async function createOrder(req, res, type) {
     return res.status(e.status || 500).json({ error: e.message || 'تعذر تجهيز الطلب' });
   }
 
+  // v5: نفس الطلب المكرر (دوسة مرتين أو إعادة إرسال) بيرجع نفس الطلب بدل ما يتعمل مرتين.
+  const clientRequestId = String(b.clientRequestId || '').trim().slice(0, 80) || null;
+  if (clientRequestId) {
+    const dup = await pool.query(
+      'SELECT * FROM orders WHERE customer_id=$1 AND client_request_id=$2 ORDER BY created_at DESC LIMIT 1',
+      [req.user.id, clientRequestId]
+    );
+    if (dup.rows.length) {
+      const presented = (await attachDispatch(dup.rows))[0];
+      return res.status(200).json({
+        order: presented, duplicate: true,
+        dispatch: { status: presented.dispatch_status, offeredTo: 0 }
+      });
+    }
+  }
+
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -951,15 +1114,27 @@ async function createOrder(req, res, type) {
       `INSERT INTO orders (
    id, type, customer_id, driver_id, store_id, store_name, from_district_id, to_district_id, delivery_address,
    items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes,
-   dropoff_lat, dropoff_lng, status_step, dispatch_status, order_state
-  ) VALUES ($1,$2,$3,NULL,$4,$5,'','',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,0,'waiting','active')
+   dropoff_lat, dropoff_lng, status_step, dispatch_status, order_state,
+   total_locked, total_locked_at, money_state, client_request_id
+  ) VALUES ($1,$2,$3,NULL,$4,$5,'','',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,0,'waiting','active',$11,NOW(),'held',$17)
   RETURNING *`,
       [
         orderId, type, req.user.id, storeId, storeName, deliveryAddress,
         JSON.stringify(itemsJson || []), subtotal, deliveryFee, discount, total,
         b.paymentMethod || 'cash', b.receiverPhone || null, b.notes || null,
-        dropLat, dropLng
+        dropLat, dropLng, clientRequestId
       ]
+    );
+    // v5: المبلغ اتقفل على السيرفر وقت الطلب، والحدث ده مكتوب في سجل الفلوس
+    await client.query(
+      `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
+       VALUES ($1,'order_total_locked',$2,'customer',$3,$4::jsonb)`,
+      [orderId, total, req.user.id, JSON.stringify({ subtotal, deliveryFee, discount, total })]
+    );
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, to_state)
+       VALUES ($1,'order_created','customer',$2,'active')`,
+      [orderId, req.user.id]
     );
     // الطلب بيوصل للكباتن المتاحين، ومحدش بياخده من غير ما يقبله
     const offered = await offerOrderToDrivers(client, orderId, '', []);
@@ -994,7 +1169,7 @@ app.get('/v1/orders', auth, async (req, res) => {
         `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
          FROM orders o LEFT JOIN users d ON o.driver_id = d.id ORDER BY o.created_at DESC LIMIT 200`
       );
-      return res.json(await attachDispatch(rows));
+      return res.json(await enrichOrders(await attachDispatch(rows), req.user));
     }
     const col = req.user.role === 'driver' ? 'driver_id' : 'customer_id';
     const { rows } = await pool.query(
@@ -1003,7 +1178,7 @@ app.get('/v1/orders', auth, async (req, res) => {
        WHERE o.${col}=$1 ORDER BY o.created_at DESC LIMIT 100`,
       [req.user.id]
     );
-    res.json(await attachDispatch(rows));
+    res.json(await enrichOrders(await attachDispatch(rows), req.user));
   } catch (e) {
     res.status(500).json({ error: 'تعذر تحميل الطلبات' });
   }
@@ -1028,7 +1203,8 @@ app.get('/v1/orders/:id/track', auth, async (req, res) => {
     delete presented.driver_name;
     delete presented.driver_vehicle;
   }
-  res.json(presented);
+  const enriched = (await enrichOrders([presented], req.user))[0];
+  res.json(enriched);
 });
 
 app.post('/v1/orders/:id/cancel', auth, async (req, res) => {
@@ -1053,9 +1229,22 @@ app.post('/v1/orders/:id/cancel', auth, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'الكابتن في الطريق — مش هينفع تلغي الطلب دلوقتي' });
     }
+    const cancelReason = String((req.body && req.body.reason) || '').trim().slice(0, 300) || null;
     await client.query(
-      `UPDATE orders SET order_state='cancelled', cancelled_at=NOW(), dispatch_status='cancelled' WHERE id=$1`,
-      [order.id]
+      `UPDATE orders SET order_state='cancelled', cancelled_at=NOW(), dispatch_status='cancelled',
+         cancelled_by=$2, cancel_reason=$3, money_state='void' WHERE id=$1`,
+      [order.id, req.user.role, cancelReason]
+    );
+    await client.query(
+      `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
+       VALUES ($1,'order_voided',$2,$3,$4,$5::jsonb)`,
+      [order.id, Number(order.total || 0), req.user.role, req.user.id,
+        JSON.stringify({ reason: cancelReason, deliveryFee: Number(order.delivery_fee || 0) })]
+    );
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state, note)
+       VALUES ($1,'order_cancelled',$2,$3,$4,'cancelled',$5)`,
+      [order.id, req.user.role, req.user.id, order.order_state, cancelReason]
     );
     await client.query(
       `UPDATE order_offers SET status='cancelled', responded_at=NOW() WHERE order_id=$1 AND status='offered'`,
@@ -1181,6 +1370,22 @@ app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) 
       [order.id, req.user.id]
     );
     await client.query("UPDATE users SET availability_status='busy' WHERE id=$1 AND role='driver'", [req.user.id]);
+    // v5: رسم التوصيل اتقفل لحظة القبول، والحدث مكتوب في سجل الفلوس
+    await client.query(
+      `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
+       VALUES ($1,'captain_fee_locked',$2,'driver',$3,$4::jsonb)`,
+      [order.id, chosenFee, req.user.id, JSON.stringify({
+        previousDeliveryFee: Number(order.delivery_fee || 0),
+        deliveryFee: chosenFee, subtotal: Number(order.subtotal || 0),
+        discount: Number(order.discount || 0), total: newTotal,
+        feeRange: { min: feeMin, max: feeMax }
+      })]
+    );
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state)
+       VALUES ($1,'captain_accepted','driver',$2,$3,'active')`,
+      [order.id, req.user.id, order.order_state]
+    );
     await client.query('COMMIT');
 
     const fresh = await pool.query(
@@ -1298,60 +1503,503 @@ app.patch('/v1/orders/:id/status', auth, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'الطلب ملغي' });
     }
+    if (order.order_state === 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ده متأكد من العميل ومقفول — مش بيتعدل' });
+    }
+    if (order.order_state === 'disputed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'فيه شكوى مفتوحة على الطلب — الإدارة بتراجعها' });
+    }
+    if (req.user.role === 'driver' && order.order_state !== 'active') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب مستني تأكيد العميل — مش هينفع تغيّر حالته' });
+    }
+
+    // v5: الكابتن مش بيقفل الطلب. التسليم بيتسجل "مستني تأكيد العميل"،
+    // والفلوس بتفضل محبوسة لحد ما العميل يأكد بنفسه.
+    if (nextStep === 3) {
+      if (!order.driver_id) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'مفيش كابتن مسند للطلب — مينفعش يتسجل تسليم' });
+      }
+      const acceptedAt = order.accepted_at ? new Date(order.accepted_at).getTime() : null;
+      const late = acceptedAt ? (Date.now() - acceptedAt) > LATE_AFTER_MINUTES * 60000 : false;
+      await client.query(
+        `UPDATE orders SET status_step=3, order_state='awaiting_confirmation',
+           delivery_claimed_at=COALESCE(delivery_claimed_at, NOW()), late_flag=$1 WHERE id=$2`,
+        [late, order.id]
+      );
+      await client.query(
+        `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state, note)
+         VALUES ($1,'delivery_claimed',$2,$3,$4,'awaiting_confirmation',$5)`,
+        [order.id, req.user.role, req.user.id, order.order_state,
+          late ? 'متأخر عن الوقت المتوقع' : null]
+      );
+      await client.query('COMMIT');
+      const fresh = await pool.query(
+        `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+         FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
+        [order.id]
+      );
+      return res.json({
+        ok: true,
+        orderId: order.id,
+        statusStep: 3,
+        orderState: 'awaiting_confirmation',
+        awaitingCustomerConfirmation: true,
+        late: late,
+        message: 'تم تسجيل إنك وصلت — الطلب مستني تأكيد العميل عشان يتقفل وتتحرر فلوسه',
+        order: (await enrichOrders(fresh.rows, req.user))[0]
+      });
+    }
 
     await client.query('UPDATE orders SET status_step=$1 WHERE id=$2', [nextStep, order.id]);
-
-    let report = null;
-    if (nextStep === 3) {
-      await client.query("UPDATE orders SET order_state='completed' WHERE id=$1", [order.id]);
-    }
-    if (nextStep === 3 && !order.settled_to_ledger && order.driver_id) {
-      const fee = Number(order.delivery_fee || 0);
-      const drvRes = await client.query(
-        `UPDATE users
-         SET completed_trips = completed_trips + 1,
-         earned_fees = earned_fees + $1
-         WHERE id=$2
-         RETURNING *`,
-        [fee, order.driver_id]
-      );
-      const drv = drvRes.rows[0];
-
-      const activeLeft = await client.query(
-        `SELECT COUNT(*)::int AS cnt FROM orders
-         WHERE driver_id=$1 AND id<>$2 AND status_step<3 AND order_state='active'`,
-        [drv.id, order.id]
-      );
-      if (activeLeft.rows[0].cnt === 0) {
-        await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [drv.id]);
-      }
-
-      const netTotal = Math.round(Number(drv.earned_fees) * (1 - DEFAULT_COMMISSION / 100));
-      const totalDue = Math.max(0, netTotal - Number(drv.settled_amount));
-      const driverCut = Math.round(fee * (1 - DEFAULT_COMMISSION / 100));
-
-      const rptRes = await client.query(
-        `INSERT INTO admin_reports (
-   order_id, driver_id, driver_name, wallet_type, wallet_number,
-   delivery_fee, driver_cut, total_trips_after, total_due_after
-  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-        [
-          order.id, drv.id, drv.name, drv.wallet_type, drv.wallet_number,
-          fee, driverCut, drv.completed_trips, totalDue
-        ]
-      );
-      report = rptRes.rows[0];
-
-      await client.query('UPDATE orders SET settled_to_ledger=TRUE WHERE id=$1', [order.id]);
-    }
-
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state)
+       VALUES ($1,'status_changed',$2,$3,$4,$4)`,
+      [order.id, req.user.role, req.user.id, order.order_state]
+    );
     await client.query('COMMIT');
-    res.json({ ok: true, orderId: order.id, statusStep: nextStep, report });
+    res.json({ ok: true, orderId: order.id, statusStep: nextStep, orderState: order.order_state });
   } catch (e) {
     await client.query('ROLLBACK');
+    if (String(e.message || '').indexOf('مقفول') >= 0 || String(e.message || '').indexOf('مكتمل') >= 0) {
+      return res.status(409).json({ error: e.message });
+    }
     res.status(500).json({ error: 'فشل تحديث الحالة' });
   } finally {
     client.release();
+  }
+});
+
+/* =========================================================================
+   v5: التسليم من الطرفين — العميل هو اللي بيقفل الطلب وبيقيّم الكابتن
+   ========================================================================= */
+
+// الفلوس بتتحرك في مكان واحد بس: لما العميل يأكد إن الطلب وصل فعلاً.
+async function releaseOrderMoney(client, order, actorRole, actorId, note) {
+  const fee = Number(order.delivery_fee || 0);
+  let driverCut = 0;
+  if (order.driver_id) {
+    const drvRes = await client.query(
+      `UPDATE users SET completed_trips = completed_trips + 1, earned_fees = earned_fees + $1
+       WHERE id=$2 RETURNING *`,
+      [fee, order.driver_id]
+    );
+    const drv = drvRes.rows[0];
+    const activeLeft = await client.query(
+      `SELECT COUNT(*)::int AS cnt FROM orders
+       WHERE driver_id=$1 AND id<>$2 AND status_step<3 AND order_state IN ('active','awaiting_confirmation')`,
+      [drv.id, order.id]
+    );
+    if (activeLeft.rows[0].cnt === 0) {
+      await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [drv.id]);
+    }
+    const netTotal = Math.round(Number(drv.earned_fees) * (1 - DEFAULT_COMMISSION / 100));
+    const totalDue = Math.max(0, netTotal - Number(drv.settled_amount));
+    driverCut = Math.round(fee * (1 - DEFAULT_COMMISSION / 100));
+    await client.query(
+      `INSERT INTO admin_reports (
+   order_id, driver_id, driver_name, wallet_type, wallet_number,
+   delivery_fee, driver_cut, total_trips_after, total_due_after
+  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [order.id, drv.id, drv.name, drv.wallet_type, drv.wallet_number,
+        fee, driverCut, drv.completed_trips, totalDue]
+    );
+  }
+  await client.query('UPDATE orders SET settled_to_ledger=TRUE WHERE id=$1', [order.id]);
+  await client.query(
+    `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
+     VALUES ($1,'money_released',$2,$3,$4,$5::jsonb)`,
+    [order.id, driverCut, actorRole, actorId, JSON.stringify({
+      deliveryFee: fee, driverCut: driverCut, commissionPct: DEFAULT_COMMISSION,
+      total: Number(order.total || 0), note: note || null
+    })]
+  );
+  return { deliveryFee: fee, driverCut: driverCut, released: true };
+}
+
+// العميل بيأكد استلام الطلب: هنا بس الطلب بيتقفل والفلوس بتتحرر.
+app.post('/v1/orders/:id/confirm-delivery', auth, async (req, res) => {
+  if (req.user.role !== 'customer') {
+    return res.status(403).json({ error: 'تأكيد الاستلام متاح لصاحب الطلب فقط' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (order.customer_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'الطلب ده مش بتاعك' });
+    }
+    if (order.order_state === 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ده متأكد بالفعل' });
+    }
+    if (order.order_state === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ملغي' });
+    }
+    if (order.order_state === 'disputed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'فيه شكوى مفتوحة على الطلب — الإدارة بتراجعها' });
+    }
+    if (order.order_state !== 'awaiting_confirmation') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'لسه الكابتن مسجلش التسليم — مينفعش تأكد الاستلام قبل كده' });
+    }
+    await client.query(
+      `UPDATE orders SET order_state='completed', customer_confirmed_at=NOW(), money_state='released'
+       WHERE id=$1`,
+      [order.id]
+    );
+    const money = await releaseOrderMoney(client, order, 'customer', req.user.id, 'customer confirmed receipt');
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state)
+       VALUES ($1,'customer_confirmed','customer',$2,'awaiting_confirmation','completed')`,
+      [order.id, req.user.id]
+    );
+    await client.query('COMMIT');
+    const fresh = await pool.query(
+      `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+       FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
+      [order.id]
+    );
+    res.json({
+      ok: true,
+      orderId: order.id,
+      orderState: 'completed',
+      money: money,
+      message: 'تم تأكيد استلام الطلب — شكراً! قيّم الكابتن لو تحب',
+      order: (await enrichOrders(fresh.rows, req.user))[0]
+    });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر تأكيد الاستلام — جرّب تاني' });
+  } finally {
+    client.release();
+  }
+});
+
+// العميل بيقول إن الطلب مجاش أو فيه مشكلة: الطلب بيتقفل مؤقتاً على الفلوس، والإدارة بتراجع.
+app.post('/v1/orders/:id/dispute', auth, async (req, res) => {
+  if (req.user.role !== 'customer') {
+    return res.status(403).json({ error: 'الشكوى متاحة لصاحب الطلب فقط' });
+  }
+  const category = String((req.body && req.body.category) || 'not_received').slice(0, 40);
+  const note = String((req.body && req.body.note) || '').trim().slice(0, 500) || null;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (order.customer_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'الطلب ده مش بتاعك' });
+    }
+    if (order.order_state === 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب متأكد ومقفول — كلّم الإدارة بخصوص الشكوى' });
+    }
+    if (order.order_state === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ملغي' });
+    }
+    await client.query(
+      `UPDATE orders SET order_state='disputed', dispute_state='customer_reported_issue',
+         dispute_note=$2, dispute_at=NOW() WHERE id=$1`,
+      [order.id, note]
+    );
+    await client.query(
+      `INSERT INTO complaints (order_id, customer_id, driver_id, category, body)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [order.id, req.user.id, order.driver_id || null, category, note]
+    );
+    await client.query(
+      `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state, note)
+       VALUES ($1,'customer_disputed','customer',$2,$3,'disputed',$4)`,
+      [order.id, req.user.id, order.order_state, category + (note ? ': ' + note : '')]
+    );
+    await client.query('COMMIT');
+    res.json({
+      ok: true,
+      orderId: order.id,
+      orderState: 'disputed',
+      message: 'تم تسجيل الشكوى — الإدارة هتراجع الطلب والفلوس محبوسة لحد ما تتحل'
+    });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر تسجيل الشكوى — جرّب تاني' });
+  } finally {
+    client.release();
+  }
+});
+
+// تقييم الكابتن بعد تأكيد الاستلام: نجوم + كلام اختياري. طلب واحد = تقييم واحد.
+app.post('/v1/orders/:id/rate-captain', auth, async (req, res) => {
+  if (req.user.role !== 'customer') {
+    return res.status(403).json({ error: 'تقييم الكابتن متاح لصاحب الطلب فقط' });
+  }
+  const stars = Math.round(Number(req.body && req.body.stars));
+  if (!Number.isFinite(stars) || stars < 1 || stars > 5) {
+    return res.status(400).json({ error: 'اختار تقييم من نجمة لخمس نجوم' });
+  }
+  const comment = String((req.body && req.body.comment) || '').trim().slice(0, 500) || null;
+  try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id=$1', [req.params.id]);
+    if (!oRes.rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
+    const order = oRes.rows[0];
+    if (order.customer_id !== req.user.id) return res.status(403).json({ error: 'الطلب ده مش بتاعك' });
+    if (order.order_state !== 'completed') {
+      return res.status(403).json({ error: 'التقييم متاح بعد ما تأكد استلام الطلب' });
+    }
+    if (!order.driver_id) return res.status(400).json({ error: 'الطلب ده ملوش كابتن يتقيّم' });
+    await pool.query(
+      `INSERT INTO captain_ratings (order_id, driver_id, customer_id, customer_name, stars, comment)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (order_id) DO UPDATE SET stars=EXCLUDED.stars, comment=EXCLUDED.comment`,
+      [order.id, order.driver_id, req.user.id, req.user.name || 'عميل', stars, comment]
+    );
+    const agg = await pool.query(
+      'SELECT COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric,1) AS avg FROM captain_ratings WHERE driver_id=$1',
+      [order.driver_id]
+    );
+    res.status(201).json({
+      ok: true,
+      orderId: order.id,
+      driverId: order.driver_id,
+      stars: stars,
+      rating: { count: Number(agg.rows[0].cnt || 0), avg: Number(agg.rows[0].avg || 0) }
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر حفظ تقييم الكابتن' });
+  }
+});
+
+// تقييم كابتن: المتوسط وعدد التقييمات وآخر الكلام. من غير أرقام هواتف العملاء.
+app.get('/v1/drivers/:id/rating', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: 'رقم الكابتن غير صحيح' });
+    const agg = await pool.query(
+      'SELECT COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric,1) AS avg FROM captain_ratings WHERE driver_id=$1',
+      [id]
+    );
+    const list = await pool.query(
+      `SELECT stars, comment, customer_name, created_at FROM captain_ratings
+       WHERE driver_id=$1 ORDER BY created_at DESC LIMIT 20`,
+      [id]
+    );
+    res.json({
+      driverId: id,
+      count: Number(agg.rows[0].cnt || 0),
+      avg: Number(agg.rows[0].avg || 0),
+      list: list.rows.map(r => ({
+        name: (r.customer_name || 'عميل').split(' ')[0],
+        stars: Number(r.stars),
+        text: r.comment || '',
+        at: r.created_at
+      }))
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل تقييم الكابتن' });
+  }
+});
+
+// الكابتن بيشوف نفسه بس: تقييمه، تأخيراته، والطلبات المستنية تأكيد العميل.
+app.get('/v1/driver/me', auth, requireRole('driver'), async (req, res) => {
+  try {
+    const uRes = await pool.query(
+      `SELECT id, name, phone, vehicle, availability_status, completed_trips, earned_fees, settled_amount,
+              wallet_type, wallet_number, preferred_district, always_available
+       FROM users WHERE id=$1 AND role='driver'`,
+      [req.user.id]
+    );
+    if (!uRes.rows.length) return res.status(404).json({ error: 'حساب الكابتن غير موجود' });
+    const u = uRes.rows[0];
+    const agg = await pool.query(
+      'SELECT COUNT(*)::int AS cnt, ROUND(AVG(stars)::numeric,1) AS avg FROM captain_ratings WHERE driver_id=$1',
+      [u.id]
+    );
+    const counts = await pool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE delivery_claimed_at IS NOT NULL)::int AS claims_total,
+         COUNT(*) FILTER (WHERE order_state='awaiting_confirmation')::int AS awaiting_confirmation,
+         COUNT(*) FILTER (WHERE order_state='disputed')::int AS disputed,
+         COUNT(*) FILTER (WHERE late_flag = TRUE)::int AS late_count,
+         COUNT(*) FILTER (WHERE order_state='completed')::int AS confirmed_trips
+       FROM orders WHERE driver_id=$1`,
+      [u.id]
+    );
+    const c = counts.rows[0];
+    res.json({
+      id: u.id,
+      name: u.name,
+      phone: u.phone,
+      vehicle: u.vehicle,
+      availabilityStatus: u.availability_status,
+      completedTrips: Number(u.completed_trips || 0),
+      earnedFees: Number(u.earned_fees || 0),
+      settledAmount: Number(u.settled_amount || 0),
+      walletType: u.wallet_type,
+      walletNumber: u.wallet_number,
+      rating: { avg: Number(agg.rows[0].avg || 0), count: Number(agg.rows[0].cnt || 0) },
+      claimsTotal: Number(c.claims_total || 0),
+      confirmedTrips: Number(c.confirmed_trips || 0),
+      awaitingConfirmation: Number(c.awaiting_confirmation || 0),
+      disputed: Number(c.disputed || 0),
+      lateCount: Number(c.late_count || 0),
+      lateAfterMinutes: LATE_AFTER_MINUTES
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل بيانات الكابتن' });
+  }
+});
+
+// سجل الفلوس لطلب واحد: العميل أو الكابتن المسند أو الإدارة.
+app.get('/v1/orders/:id/money-events', auth, async (req, res) => {
+  try {
+    const oRes = await pool.query('SELECT id, customer_id, driver_id FROM orders WHERE id=$1', [req.params.id]);
+    if (!oRes.rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
+    const o = oRes.rows[0];
+    const allowed = req.user.role === 'admin' || o.customer_id === req.user.id || o.driver_id === req.user.id;
+    if (!allowed) return res.status(403).json({ error: 'غير مصرح لك' });
+    const { rows } = await pool.query(
+      'SELECT id, event, amount, currency, actor_role, detail, created_at FROM money_events WHERE order_id=$1 ORDER BY id ASC',
+      [req.params.id]
+    );
+    res.json(rows);
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل سجل الفلوس' });
+  }
+});
+
+// الإدارة بتحل الطلب اللي العميل مأكّدش استلامه: تأكيد أو إلغاء، وبسبب مكتوب.
+app.post('/v1/admin/orders/:id/resolve', auth, requireRole('admin'), async (req, res) => {
+  const decision = String((req.body && req.body.decision) || '').trim();
+  const note = String((req.body && req.body.note) || '').trim().slice(0, 500);
+  if (!['confirmed', 'cancelled'].includes(decision)) {
+    return res.status(400).json({ error: 'القرار لازم يكون confirmed أو cancelled' });
+  }
+  if (!note) return res.status(400).json({ error: 'اكتب سبب القرار الأول' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (order.order_state === 'completed') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب مقفول بالفعل' });
+    }
+    if (decision === 'confirmed') {
+      await client.query(
+        `UPDATE orders SET order_state='completed', customer_confirmed_at=COALESCE(customer_confirmed_at, NOW()),
+           money_state='released' WHERE id=$1`,
+        [order.id]
+      );
+      await releaseOrderMoney(client, order, 'admin', req.user.id, note);
+      await client.query(
+        `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state, note)
+         VALUES ($1,'admin_confirmed','admin',$2,$3,'completed',$4)`,
+        [order.id, req.user.id, order.order_state, note]
+      );
+    } else {
+      await client.query(
+        `UPDATE orders SET order_state='cancelled', cancelled_at=NOW(), dispatch_status='cancelled',
+           cancelled_by='admin', cancel_reason=$2, money_state='void' WHERE id=$1`,
+        [order.id, note]
+      );
+      await client.query(
+        `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
+         VALUES ($1,'order_voided',$2,'admin',$3,$4::jsonb)`,
+        [order.id, Number(order.total || 0), req.user.id, JSON.stringify({ reason: note })]
+      );
+      await client.query(
+        `INSERT INTO order_events (order_id, event, actor_role, actor_id, from_state, to_state, note)
+         VALUES ($1,'admin_cancelled','admin',$2,$3,'cancelled',$4)`,
+        [order.id, req.user.id, order.order_state, note]
+      );
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, orderId: order.id, decision: decision });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر تنفيذ القرار' });
+  } finally {
+    client.release();
+  }
+});
+
+// ملخص الرقابة: طلبات متأخرة، مستنية تأكيد، شكاوى، وكباتن بيتقفل عندهم طلبات كتير.
+app.get('/v1/admin/oversight/summary', auth, requireRole('admin'), async (req, res) => {
+  try {
+    const lateOrders = await pool.query(
+      `SELECT id, store_name, driver_id, status_step, order_state, created_at, accepted_at, delivery_claimed_at,
+              ROUND((EXTRACT(EPOCH FROM (NOW() - created_at))/60)::numeric)::int AS minutes_since_created
+       FROM orders
+       WHERE order_state IN ('active','awaiting_confirmation')
+         AND created_at < NOW() - ($1::int * INTERVAL '1 minute')
+       ORDER BY created_at ASC LIMIT 50`,
+      [LATE_AFTER_MINUTES]
+    );
+    const unconfirmed = await pool.query(
+      `SELECT id, store_name, driver_id, delivery_claimed_at,
+              ROUND((EXTRACT(EPOCH FROM (NOW() - delivery_claimed_at))/3600)::numeric, 1) AS hours_waiting
+       FROM orders WHERE order_state='awaiting_confirmation' ORDER BY delivery_claimed_at ASC LIMIT 50`
+    );
+    const disputed = await pool.query(
+      `SELECT o.id, o.store_name, o.driver_id, o.dispute_note, o.dispute_at, o.total
+       FROM orders o WHERE o.order_state='disputed' ORDER BY o.dispute_at DESC LIMIT 50`
+    );
+    const complaints = await pool.query(
+      `SELECT id, order_id, customer_id, driver_id, category, body, status, created_at
+       FROM complaints ORDER BY created_at DESC LIMIT 50`
+    );
+    const captains = await pool.query(
+      `SELECT u.id, u.name, u.completed_trips,
+         COUNT(o.id) FILTER (WHERE o.delivery_claimed_at IS NOT NULL)::int AS claims_total,
+         COUNT(o.id) FILTER (WHERE o.order_state='completed')::int AS confirmed,
+         COUNT(o.id) FILTER (WHERE o.order_state='awaiting_confirmation')::int AS awaiting,
+         COUNT(o.id) FILTER (WHERE o.order_state='disputed')::int AS disputed,
+         COUNT(o.id) FILTER (WHERE o.late_flag = TRUE)::int AS late_count,
+         COALESCE((SELECT ROUND(AVG(stars)::numeric,1) FROM captain_ratings r WHERE r.driver_id=u.id), 0) AS rating_avg,
+         COALESCE((SELECT COUNT(*)::int FROM captain_ratings r WHERE r.driver_id=u.id), 0) AS rating_count
+       FROM users u LEFT JOIN orders o ON o.driver_id = u.id
+       WHERE u.role='driver'
+       GROUP BY u.id, u.name, u.completed_trips
+       ORDER BY awaiting DESC, late_count DESC, u.id ASC`
+    );
+    res.json({
+      lateAfterMinutes: LATE_AFTER_MINUTES,
+      unconfirmedAlertHours: UNCONFIRMED_ALERT_HOURS,
+      counts: {
+        lateOrders: lateOrders.rows.length,
+        unconfirmed: unconfirmed.rows.length,
+        disputed: disputed.rows.length,
+        openComplaints: complaints.rows.filter(r => r.status === 'open').length
+      },
+      lateOrders: lateOrders.rows,
+      unconfirmedOrders: unconfirmed.rows,
+      disputedOrders: disputed.rows,
+      complaints: complaints.rows,
+      captains: captains.rows
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل ملخص الرقابة' });
   }
 });
 
