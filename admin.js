@@ -27,7 +27,13 @@ function round2(n) {
 }
 
 function jwtSecret() {
-  return process.env.JWT_SECRET || 'change_this_secret_in_render';
+  // v5.2: مفيش مفتاح افتراضي. لو المتغير ناقص أو لسه القيمة اللي في الريبو العام،
+  // بنرمي خطأ بدل ما نتحقق بمفتاح معروف لأي حد.
+  const secret = String(process.env.JWT_SECRET || '').trim();
+  if (!secret || secret === 'change_this_secret_in_render') {
+    throw new Error('JWT_SECRET is missing or is the public default from the repo');
+  }
+  return secret;
 }
 
 async function initSchema(pool) {
@@ -426,56 +432,6 @@ function router(pool) {
     } catch (e) {
       console.error('captains failed:', e.message);
       res.status(500).json({ error: 'تعذر تحميل الكباتن' });
-    }
-  });
-
-  /* ------------------------------ سجل الفلوس والأحداث ------------------------------ */
-  r.get('/money-events', async (req, res) => {
-    try {
-      const params = [];
-      let where = '1=1';
-      if (req.query.orderId) { params.push(String(req.query.orderId)); where += ' AND order_id = $' + params.length; }
-      if (req.query.from) {
-        const from = new Date(req.query.from);
-        if (!isNaN(from.getTime())) { params.push(from); where += ' AND created_at >= $' + params.length; }
-      }
-      const limit = Math.min(Number(req.query.limit) || 200, 500);
-      const { rows } = await pool.query(
-        `SELECT id, order_id, event, amount, currency, actor_role, actor_id, detail, created_at
-         FROM money_events WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ${limit}`,
-        params
-      );
-      const totals = {};
-      for (const row of rows) {
-        const key = row.event;
-        totals[key] = round2((totals[key] || 0) + Number(row.amount || 0));
-      }
-      res.json({ events: rows, totals });
-    } catch (e) {
-      console.error('money events failed:', e.message);
-      res.status(500).json({ error: 'تعذر تحميل سجل الفلوس' });
-    }
-  });
-
-  r.get('/order-events', async (req, res) => {
-    try {
-      const params = [];
-      let where = '1=1';
-      if (req.query.orderId) { params.push(String(req.query.orderId)); where += ' AND order_id = $' + params.length; }
-      if (req.query.from) {
-        const from = new Date(req.query.from);
-        if (!isNaN(from.getTime())) { params.push(from); where += ' AND created_at >= $' + params.length; }
-      }
-      const limit = Math.min(Number(req.query.limit) || 200, 500);
-      const { rows } = await pool.query(
-        `SELECT id, order_id, event, actor_role, actor_id, from_state, to_state, note, created_at
-         FROM order_events WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ${limit}`,
-        params
-      );
-      res.json({ events: rows });
-    } catch (e) {
-      console.error('order events failed:', e.message);
-      res.status(500).json({ error: 'تعذر تحميل سجل الأحداث' });
     }
   });
 

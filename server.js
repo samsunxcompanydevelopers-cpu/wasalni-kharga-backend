@@ -29,7 +29,16 @@ const pool = new Pool({
     : { rejectUnauthorized: false }
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_render';
+// v5.2: مفيش مفتاح توقيع افتراضي. لو المتغير ناقص أو لسه القيمة الافتراضية اللي في الريبو العام،
+// السيرفر بيقف عند الإقلاع بدل ما يوقّع توكنات بمفتاح أي حد يقدر يقراه.
+const JWT_SECRET = String(process.env.JWT_SECRET || '').trim();
+if (!JWT_SECRET || JWT_SECRET === 'change_this_secret_in_render') {
+  console.error('FATAL: JWT_SECRET is missing or is the public default from the repo. Set a random 32+ character value in the service environment.');
+  process.exit(1);
+}
+if (JWT_SECRET.length < 32) {
+  console.warn('WARNING: JWT_SECRET is shorter than 32 characters; a longer random value is safer.');
+}
 const DEFAULT_COMMISSION = Number(process.env.APP_COMMISSION_PCT || 20);
 const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 25);
 // v4: الكابتن هو اللي بيحدد رسم التوصيل وقت القبول، والسيرفر بيرفض أي رقم برّه المدى ده.
@@ -43,6 +52,13 @@ const OFFER_TTL_MINUTES = Number(process.env.OFFER_TTL_MINUTES || 10);
 const MAX_OFFERS_PER_ORDER = Number(process.env.MAX_OFFERS_PER_ORDER || 10);
 // v5: التسليم من الطرفين. الكابتن بيسجل إنه وصل، والعميل هو اللي بيقفل الطلب.
 // الطلب اللي العميل مأكّدش استلامه بيفضل مفتوح وفلوسه محبوسة لحد ما الإدارة تحلّه — مفيش إغلاق تلقائي.
+// v5.2: حد لمحاولات الدخول الفاشلة. الرقم بيتقفل بعد 5 محاولات غلط، والـIP بعد 20
+// (أعلى عشان شبكات المحمول في مصر بتشارك نفس الـIP بين عملاء كتير، و5 لكل IP هتقفل ناس مش متهمة).
+const LOGIN_MAX_PHONE_FAILURES = Number(process.env.LOGIN_MAX_PHONE_FAILURES || 5);
+const LOGIN_MAX_IP_FAILURES = Number(process.env.LOGIN_MAX_IP_FAILURES || 20);
+const LOGIN_BLOCK_MINUTES = Number(process.env.LOGIN_BLOCK_MINUTES || 15);
+const loginThrottle = new Map();
+
 const LATE_AFTER_MINUTES = Number(process.env.LATE_AFTER_MINUTES || 45);
 const UNCONFIRMED_ALERT_HOURS = Number(process.env.UNCONFIRMED_ALERT_HOURS || 12);
 
@@ -490,6 +506,42 @@ function signUser(u) {
   return jwt.sign({ id: u.id, role: u.role, name: u.name, phone: u.phone }, JWT_SECRET, { expiresIn: '30d' });
 }
 
+/* v5.2: عدّاد محاولات الدخول. في الذاكرة لأن السيرفر نسخة واحدة؛ إعادة التشغيل بتصفّره. */
+function loginWaitSeconds(key) {
+  const rec = loginThrottle.get(key);
+  if (!rec) return 0;
+  const now = Date.now();
+  if (rec.blockedUntil && rec.blockedUntil > now) return Math.ceil((rec.blockedUntil - now) / 1000);
+  if (rec.blockedUntil && rec.blockedUntil <= now) { loginThrottle.delete(key); return 0; }
+  if (now - rec.first > LOGIN_BLOCK_MINUTES * 60000) { loginThrottle.delete(key); return 0; }
+  return 0;
+}
+
+function loginRegisterFailure(key, max) {
+  const now = Date.now();
+  const rec = loginThrottle.get(key) || { count: 0, first: now, blockedUntil: 0 };
+  if (now - rec.first > LOGIN_BLOCK_MINUTES * 60000) { rec.count = 0; rec.first = now; rec.blockedUntil = 0; }
+  rec.count += 1;
+  if (rec.count >= max) {
+    rec.blockedUntil = now + LOGIN_BLOCK_MINUTES * 60000;
+    rec.count = 0;
+    console.warn('login throttled for ' + key.slice(0, 24) + ' until +' + LOGIN_BLOCK_MINUTES + 'm');
+  }
+  loginThrottle.set(key, rec);
+  if (loginThrottle.size > 2000) {
+    for (const [k, v] of loginThrottle) {
+      if ((!v.blockedUntil || v.blockedUntil <= now) && now - v.first > LOGIN_BLOCK_MINUTES * 60000) loginThrottle.delete(k);
+    }
+  }
+}
+
+function loginClearPhone(key) { loginThrottle.delete(key); }
+
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xf || req.ip || 'unknown';
+}
+
 function parseMoney(value) {
   if (value === undefined || value === null || value === '') return 0;
   const n = Number(value);
@@ -601,7 +653,7 @@ function shapeStore(storeRow, items) {
 /* =========================================================================
    الصحة والتسجيل
    ========================================================================= */
-app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 5.1 }));
+app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 5.2 }));
 
 // إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
 // التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
@@ -680,19 +732,41 @@ app.post('/v1/auth/login', async (req, res) => {
     return res.status(400).json({ error: 'نوع الحساب غير صحيح' });
   }
 
+  const phoneKey = 'p:' + String(phone).trim();
+  const ipKey = 'i:' + clientIp(req);
+  const waitPhone = loginWaitSeconds(phoneKey);
+  const waitIp = loginWaitSeconds(ipKey);
+  if (waitPhone || waitIp) {
+    const wait = Math.max(waitPhone, waitIp);
+    const minutes = Math.max(1, Math.ceil(wait / 60));
+    res.set('Retry-After', String(wait));
+    return res.status(429).json({
+      error: 'محاولات دخول كتير على الرقم ده — استنى ' + minutes + ' دقيقة وجرب تاني'
+    });
+  }
+
   // نفس الرقم ممكن يكون عليه حساب عميل وحساب إدارة: بنجرب كلمة المرور على كل حساب
   // ولو التطبيق حدد النوع بنقصر البحث عليه
   const params = [phone.trim()];
   let sql = 'SELECT * FROM users WHERE phone=$1';
   if (role) { sql += ' AND role=$2'; params.push(role); }
   const { rows } = await pool.query(sql, params);
-  if (!rows.length) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+  if (!rows.length) {
+    loginRegisterFailure(phoneKey, LOGIN_MAX_PHONE_FAILURES);
+    loginRegisterFailure(ipKey, LOGIN_MAX_IP_FAILURES);
+    return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+  }
 
   let user = null;
   for (const row of rows) {
     if (await bcrypt.compare(password, row.password_hash)) { user = row; break; }
   }
-  if (!user) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+  if (!user) {
+    loginRegisterFailure(phoneKey, LOGIN_MAX_PHONE_FAILURES);
+    loginRegisterFailure(ipKey, LOGIN_MAX_IP_FAILURES);
+    return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+  }
+  loginClearPhone(phoneKey);
 
   delete user.password_hash;
   res.json({ token: signUser(user), user });
