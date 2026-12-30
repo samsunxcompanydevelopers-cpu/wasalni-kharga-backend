@@ -609,7 +609,7 @@ app.get('/v1/stores/:id/rating-eligibility', auth, async (req, res) => {
     const delivered = await pool.query(
       `SELECT id FROM orders
        WHERE customer_id=$1 AND store_id=$2 AND type='store'
-         AND status_step=3 AND order_state='active'
+         AND status_step=3 AND order_state <> 'cancelled'
        ORDER BY created_at DESC`,
       [req.user.id, req.params.id]
     );
@@ -649,7 +649,7 @@ app.post('/v1/stores/:id/ratings', auth, async (req, res) => {
     const params = [req.user.id, req.params.id];
     let q = `SELECT id FROM orders
              WHERE customer_id=$1 AND store_id=$2 AND type='store'
-               AND status_step=3 AND order_state='active'`;
+               AND status_step=3 AND order_state <> 'cancelled'`;
     if (wantedOrder) { params.push(wantedOrder); q += ' AND id=$3'; }
     q += ' ORDER BY created_at DESC LIMIT 1';
     const ordRes = await pool.query(q, params);
