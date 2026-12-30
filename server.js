@@ -219,13 +219,22 @@ async function initDB() {
   }
 
   if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
-    const exists = await pool.query("SELECT id FROM users WHERE phone=$1 AND role='admin'", [process.env.ADMIN_PHONE]);
+    const exists = await pool.query("SELECT id, password_hash FROM users WHERE phone=$1 AND role='admin'", [process.env.ADMIN_PHONE]);
     if (!exists.rows.length) {
       const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
       await pool.query(
         'INSERT INTO users (role, name, phone, password_hash) VALUES ($1,$2,$3,$4)',
         ['admin', 'إدارة وصلني الخارجة', process.env.ADMIN_PHONE, hash]
       );
+    } else {
+      // كلمة مرور الإدارة في البيئة هي المصدر: لو اتغيّرت، الحساب بيتحدّث معاها
+      const row = exists.rows[0];
+      const same = await bcrypt.compare(process.env.ADMIN_PASSWORD, row.password_hash || '');
+      if (!same) {
+        const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
+        await pool.query('UPDATE users SET password_hash=$1 WHERE id=$2', [hash, row.id]);
+        console.log('admin password synced from ADMIN_PASSWORD');
+      }
     }
   }
 
