@@ -3,64 +3,72 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const fs = require('fs');
+const path = require('path');
 const { Pool } = require('pg');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 const pool = new Pool({
- connectionString: process.env.DATABASE_URL,
- ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('localhost')
- ? false
- : { rejectUnauthorized: false }
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('localhost')
+    ? false
+    : { rejectUnauthorized: false }
 });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret_in_render';
 const DEFAULT_COMMISSION = Number(process.env.APP_COMMISSION_PCT || 20);
 const MIN_DELIVERY_FEE = Number(process.env.MIN_DELIVERY_FEE || 25);
+// مدة صلاحية عرض الطلب للكابتن (بالدقايق). بعدها العرض بيتلغي والطلب يرجع "بانتظار كابتن".
+const OFFER_TTL_MINUTES = Number(process.env.OFFER_TTL_MINUTES || 10);
+const MAX_OFFERS_PER_ORDER = Number(process.env.MAX_OFFERS_PER_ORDER || 10);
 
+/* =========================================================================
+   تهيئة قاعدة البيانات
+   ========================================================================= */
 async function initDB() {
- await pool.query(`
+  await pool.query(`
  CREATE TABLE IF NOT EXISTS users (
- id SERIAL PRIMARY KEY,
- role TEXT NOT NULL CHECK (role IN ('customer', 'driver', 'admin')),
- name TEXT NOT NULL,
- phone TEXT UNIQUE NOT NULL,
- password_hash TEXT NOT NULL,
- district_id TEXT,
- address_details TEXT,
- wallet_type TEXT,
- wallet_number TEXT,
- always_available TEXT,
- vehicle TEXT,
- preferred_district TEXT,
- availability_status TEXT DEFAULT 'available' CHECK (availability_status IN ('available','busy','offline')),
- completed_trips INT DEFAULT 0,
- earned_fees NUMERIC DEFAULT 0,
- settled_amount NUMERIC DEFAULT 0,
- created_at TIMESTAMP DEFAULT NOW()
+  id SERIAL PRIMARY KEY,
+  role TEXT NOT NULL CHECK (role IN ('customer', 'driver', 'admin')),
+  name TEXT NOT NULL,
+  phone TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  district_id TEXT,
+  address_details TEXT,
+  wallet_type TEXT,
+  wallet_number TEXT,
+  always_available TEXT,
+  vehicle TEXT,
+  preferred_district TEXT,
+  availability_status TEXT DEFAULT 'available' CHECK (availability_status IN ('available','busy','offline')),
+  completed_trips INT DEFAULT 0,
+  earned_fees NUMERIC DEFAULT 0,
+  settled_amount NUMERIC DEFAULT 0,
+  created_at TIMESTAMP DEFAULT NOW()
  );
 
  CREATE TABLE IF NOT EXISTS orders (
- id TEXT PRIMARY KEY,
- type TEXT NOT NULL CHECK (type IN ('store','errand')),
- customer_id INT REFERENCES users(id),
- driver_id INT REFERENCES users(id),
- store_name TEXT NOT NULL,
- from_district_id TEXT NOT NULL,
- to_district_id TEXT NOT NULL,
- items_json JSONB DEFAULT '[]'::jsonb,
- subtotal NUMERIC DEFAULT 0,
- delivery_fee NUMERIC NOT NULL,
- discount NUMERIC DEFAULT 0,
- total NUMERIC NOT NULL,
- payment_method TEXT DEFAULT 'cash',
- receiver_phone TEXT,
- notes TEXT,
- status_step INT DEFAULT 0,
- settled_to_ledger BOOLEAN DEFAULT FALSE,
- created_at TIMESTAMP DEFAULT NOW()
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL CHECK (type IN ('store','errand')),
+  customer_id INT REFERENCES users(id),
+  driver_id INT REFERENCES users(id),
+  store_name TEXT NOT NULL,
+  from_district_id TEXT NOT NULL,
+  to_district_id TEXT NOT NULL,
+  items_json JSONB DEFAULT '[]'::jsonb,
+  subtotal NUMERIC DEFAULT 0,
+  delivery_fee NUMERIC NOT NULL,
+  discount NUMERIC DEFAULT 0,
+  total NUMERIC NOT NULL,
+  payment_method TEXT DEFAULT 'cash',
+  receiver_phone TEXT,
+  notes TEXT,
+  status_step INT DEFAULT 0,
+  settled_to_ledger BOOLEAN DEFAULT FALSE,
+  created_at TIMESTAMP DEFAULT NOW()
  );
 
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dropoff_lat DOUBLE PRECISION;
@@ -68,460 +76,1156 @@ async function initDB() {
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_lat DOUBLE PRECISION;
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_lng DOUBLE PRECISION;
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_location_at TIMESTAMP;
+ -- v3: إسناد الطلبات للكابتن (عرض / قبول / رفض) + الإلغاء
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS store_id TEXT;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_status TEXT DEFAULT 'waiting';
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_state TEXT DEFAULT 'active';
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMP;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;
 
  CREATE TABLE IF NOT EXISTS admin_reports (
- id SERIAL PRIMARY KEY,
- order_id TEXT REFERENCES orders(id),
- driver_id INT REFERENCES users(id),
- driver_name TEXT NOT NULL,
- wallet_type TEXT,
- wallet_number TEXT,
- delivery_fee NUMERIC NOT NULL,
- driver_cut NUMERIC NOT NULL,
- total_trips_after INT NOT NULL,
- total_due_after NUMERIC NOT NULL,
- is_read BOOLEAN DEFAULT FALSE,
- created_at TIMESTAMP DEFAULT NOW()
+  id SERIAL PRIMARY KEY,
+  order_id TEXT REFERENCES orders(id),
+  driver_id INT REFERENCES users(id),
+  driver_name TEXT NOT NULL,
+  wallet_type TEXT,
+  wallet_number TEXT,
+  delivery_fee NUMERIC NOT NULL,
+  driver_cut NUMERIC NOT NULL,
+  total_trips_after INT NOT NULL,
+  total_due_after NUMERIC NOT NULL,
+  is_read BOOLEAN DEFAULT FALSE,
+  created_at TIMESTAMP DEFAULT NOW()
  );
 
  CREATE TABLE IF NOT EXISTS settlements (
- id SERIAL PRIMARY KEY,
- driver_id INT REFERENCES users(id),
- driver_name TEXT NOT NULL,
- wallet_type TEXT,
- wallet_number TEXT,
- amount NUMERIC NOT NULL,
- created_at TIMESTAMP DEFAULT NOW()
+  id SERIAL PRIMARY KEY,
+  driver_id INT REFERENCES users(id),
+  driver_name TEXT NOT NULL,
+  wallet_type TEXT,
+  wallet_number TEXT,
+  amount NUMERIC NOT NULL,
+  created_at TIMESTAMP DEFAULT NOW()
  );
- `);
 
- if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
- const exists = await pool.query('SELECT id FROM users WHERE phone=$1', [process.env.ADMIN_PHONE]);
- if (!exists.rows.length) {
- const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
- await pool.query(
- 'INSERT INTO users (role, name, phone, password_hash) VALUES ($1,$2,$3,$4)',
- ['admin', 'إدارة وصلني الخارجة', process.env.ADMIN_PHONE, hash]
+ CREATE TABLE IF NOT EXISTS districts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  zone INT NOT NULL DEFAULT 1,
+  fee NUMERIC NOT NULL DEFAULT 15,
+  lat DOUBLE PRECISION,
+  lng DOUBLE PRECISION
  );
- }
- }
+
+ CREATE TABLE IF NOT EXISTS stores (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'food',
+  district_id TEXT NOT NULL DEFAULT 'gamel',
+  image_url TEXT,
+  maps_url TEXT,
+  rating NUMERIC DEFAULT 0,
+  reviews INT DEFAULT 0,
+  eta TEXT,
+  eta_min INT DEFAULT 0,
+  base_fee NUMERIC DEFAULT 15,
+  is_open BOOLEAN DEFAULT TRUE,
+  is_featured BOOLEAN DEFAULT FALSE,
+  badge TEXT,
+  tags JSONB DEFAULT '[]'::jsonb,
+  is_placeholder BOOLEAN DEFAULT TRUE,
+  sort_order INT DEFAULT 0,
+  updated_at TIMESTAMP DEFAULT NOW()
+ );
+
+ CREATE TABLE IF NOT EXISTS store_items (
+  id TEXT PRIMARY KEY,
+  store_id TEXT NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  section TEXT NOT NULL DEFAULT 'عام',
+  name TEXT NOT NULL,
+  description TEXT,
+  price NUMERIC NOT NULL CHECK (price >= 0),
+  is_popular BOOLEAN DEFAULT FALSE,
+  is_available BOOLEAN DEFAULT TRUE,
+  sort_order INT DEFAULT 0
+ );
+ CREATE INDEX IF NOT EXISTS store_items_store_idx ON store_items(store_id);
+
+ CREATE TABLE IF NOT EXISTS order_offers (
+  id SERIAL PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  driver_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'offered' CHECK (status IN ('offered','accepted','rejected','expired','cancelled')),
+  created_at TIMESTAMP DEFAULT NOW(),
+  responded_at TIMESTAMP,
+  UNIQUE (order_id, driver_id)
+ );
+ CREATE INDEX IF NOT EXISTS order_offers_driver_idx ON order_offers(driver_id, status);
+  `);
+
+  if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
+    const exists = await pool.query('SELECT id FROM users WHERE phone=$1', [process.env.ADMIN_PHONE]);
+    if (!exists.rows.length) {
+      const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
+      await pool.query(
+        'INSERT INTO users (role, name, phone, password_hash) VALUES ($1,$2,$3,$4)',
+        ['admin', 'إدارة وصلني الخارجة', process.env.ADMIN_PHONE, hash]
+      );
+    }
+  }
+
+  await seedDistricts();
+  await seedStoresIfEmpty();
 }
 
+/* =========================================================================
+   بيانات الأحياء والمتاجر — تُقرأ من data/ وتُزرع مرة واحدة فقط.
+   تحميل بيانات المتاجر الحقيقية = تغيير بيانات (data/stores.json أو
+   POST /v1/admin/stores/import) وليس تغيير كود.
+   ========================================================================= */
+function readDataFile(name) {
+  try {
+    const p = path.join(__dirname, name);
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (e) {
+    console.error('Failed to read data/' + name + ':', e.message);
+    return null;
+  }
+}
+
+async function seedDistricts() {
+  const list = readDataFile('districts.json');
+  if (!Array.isArray(list) || !list.length) return;
+  const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM districts');
+  if (rows[0].cnt > 0) return;
+  for (const d of list) {
+    await pool.query(
+      'INSERT INTO districts (id, name, zone, fee, lat, lng) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING',
+      [d.id, d.name, d.zone || 1, d.fee || 15, d.lat || null, d.lng || null]
+    );
+  }
+  console.log('Seeded ' + list.length + ' districts');
+}
+
+async function seedStoresIfEmpty() {
+  const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM stores');
+  if (rows[0].cnt > 0) return;
+  const list = readDataFile('stores.json');
+  if (!Array.isArray(list) || !list.length) return;
+  await importStores(list);
+  console.log('Seeded ' + list.length + ' placeholder stores from data/stores.json');
+}
+
+/* استبدال كامل لبيانات المتاجر. المدخل بنفس شكل اللي التطبيق بيرسمه. */
+async function importStores(stores) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM store_items');
+    await client.query('DELETE FROM stores');
+    let storeCount = 0;
+    let itemCount = 0;
+    for (let s = 0; s < stores.length; s++) {
+      const st = stores[s];
+      if (!st || !st.id || !st.name) continue;
+      await client.query(
+        `INSERT INTO stores (id, name, category, district_id, image_url, maps_url, rating, reviews,
+          eta, eta_min, base_fee, is_open, is_featured, badge, tags, is_placeholder, sort_order, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NOW())`,
+        [
+          String(st.id), String(st.name), st.category || 'food', st.districtId || 'gamel',
+          st.image || null, st.mapsUrl || null,
+          Number(st.rating) || 0, Number(st.reviews) || 0,
+          st.eta || '', Number(st.etaMin) || 0, Number(st.baseFee) || 15,
+          st.isOpen !== false, st.isFeatured === true, st.badge || null,
+          JSON.stringify(Array.isArray(st.tags) ? st.tags : []),
+          st.placeholder === true, s
+        ]
+      );
+      storeCount++;
+      const items = Array.isArray(st.items) ? st.items : [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || !it.id || !it.name) continue;
+        const price = Number(it.price);
+        if (!Number.isFinite(price) || price < 0) continue;
+        await client.query(
+          `INSERT INTO store_items (id, store_id, section, name, description, price, is_popular, is_available, sort_order)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [String(it.id), String(st.id), it.cat || it.section || 'عام', String(it.name),
+            it.desc || it.description || null, price, it.popular === true, it.isAvailable !== false, i]
+        );
+        itemCount++;
+      }
+    }
+    await client.query('COMMIT');
+    return { stores: storeCount, items: itemCount };
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/* =========================================================================
+   أدوات مساعدة
+   ========================================================================= */
 function auth(req, res, next) {
- const token = (req.headers.authorization || '').replace('Bearer ', '');
- if (!token) return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً' });
- try {
- req.user = jwt.verify(token, JWT_SECRET);
- next();
- } catch (e) {
- res.status(401).json({ error: 'انتهت صلاحية الجلسة' });
- }
+  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  if (!token) return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch (e) {
+    res.status(401).json({ error: 'انتهت صلاحية الجلسة' });
+  }
 }
 
 function requireRole(...roles) {
- return (req, res, next) => {
- if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'غير مصرح لك بالوصول' });
- next();
- };
+  return (req, res, next) => {
+    if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'غير مصرح لك بالوصول' });
+    next();
+  };
 }
 
 function signUser(u) {
- return jwt.sign({ id: u.id, role: u.role, name: u.name, phone: u.phone }, JWT_SECRET, { expiresIn: '30d' });
-}
-
-app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api' }));
-
-app.post('/v1/auth/register', async (req, res) => {
- try {
- const {
- role, name, phone, password,
- districtId, addressDetails,
- walletType, walletNumber, alwaysAvailable, vehicle, preferredDistrict
- } = req.body;
-
- if (!['customer', 'driver'].includes(role) || !name || !phone || !password) {
- return res.status(400).json({ error: 'البيانات الأساسية مطلوبة (النوع، الاسم، الهاتف، كلمة المرور)' });
- }
- if (role === 'driver' && (!walletType || !walletNumber || !alwaysAvailable)) {
- return res.status(400).json({ error: 'بيانات المحفظة والتفرغ مطلوبة للكابتن' });
- }
-
- const hash = await bcrypt.hash(password, 10);
- const { rows } = await pool.query(
- `INSERT INTO users (
- role, name, phone, password_hash, district_id, address_details,
- wallet_type, wallet_number, always_available, vehicle, preferred_district, availability_status
- ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
- RETURNING id, role, name, phone, district_id, address_details, wallet_type, wallet_number,
- always_available, vehicle, preferred_district, availability_status, completed_trips, earned_fees, settled_amount`,
- [
- role, name, phone.trim(), hash,
- districtId || null, addressDetails || null,
- walletType || null, walletNumber || null, alwaysAvailable || null,
- vehicle || null, preferredDistrict || null,
- role === 'driver' ? 'available' : null
- ]
- );
-
- const user = rows[0];
- res.status(201).json({ token: signUser(user), user });
- } catch (err) {
- if (err.code === '23505') return res.status(409).json({ error: 'رقم الهاتف مسجل بالفعل' });
- res.status(500).json({ error: 'خطأ في إنشاء الحساب' });
- }
-});
-
-app.post('/v1/auth/login', async (req, res) => {
- const { phone, password } = req.body;
- if (!phone || !password) return res.status(400).json({ error: 'أدخل رقم الهاتف وكلمة المرور' });
-
- const { rows } = await pool.query('SELECT * FROM users WHERE phone=$1', [phone.trim()]);
- if (!rows.length) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
-
- const user = rows[0];
- const ok = await bcrypt.compare(password, user.password_hash);
- if (!ok) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
-
- delete user.password_hash;
- res.json({ token: signUser(user), user });
-});
-
-async function findFreeDriver(preferredDistrictId) {
- const { rows } = await pool.query(
- `SELECT id, name, phone, vehicle, wallet_type, wallet_number
- FROM users
- WHERE role='driver' AND availability_status='available'
- ORDER BY (preferred_district = $1) DESC, completed_trips ASC
- LIMIT 1`,
- [preferredDistrictId]
- );
- return rows[0] || null;
+  return jwt.sign({ id: u.id, role: u.role, name: u.name, phone: u.phone }, JWT_SECRET, { expiresIn: '30d' });
 }
 
 function parseMoney(value) {
- if (value === undefined || value === null || value === '') return 0;
- const n = Number(value);
- return Number.isFinite(n) ? n : NaN;
+  if (value === undefined || value === null || value === '') return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : NaN;
 }
 
-async function createAndDispatch(req, res, type) {
- const {
- storeName, fromDistrictId, toDistrictId, items,
- subtotal, deliveryFee, discount, paymentMethod, receiverPhone, notes, dropoff
- } = req.body;
+const COUPONS = {
+  KHARGA15: { code: 'KHARGA15', type: 'delivery_pct', value: 100, label: 'توصيل مجاني لأول طلب في الخارجة' },
+  WAHA20: { code: 'WAHA20', type: 'flat', value: 20, minSubtotal: 100, label: 'خصم 20 ج.م للطلبات فوق 100 ج.م' }
+};
 
- // موقع العميل على الخريطة (اختياري، ما بيأثرش على أي طلب قديم)
- const dropLatNum = dropoff && Number.isFinite(Number(dropoff.lat)) ? Number(dropoff.lat) : null;
- const dropLngNum = dropoff && Number.isFinite(Number(dropoff.lng)) ? Number(dropoff.lng) : null;
- const dropLat = (dropLatNum !== null && Math.abs(dropLatNum) <= 90) ? dropLatNum : null;
- const dropLng = (dropLngNum !== null && Math.abs(dropLngNum) <= 180) ? dropLngNum : null;
-
- // المبالغ تُحسب على السيرفر فقط، ولا يُعتمد على أي total قادم من التطبيق
- const subtotalNum = parseMoney(subtotal);
- const deliveryNum = parseMoney(deliveryFee);
- const discountNum = parseMoney(discount);
- if (!Number.isFinite(subtotalNum) || subtotalNum < 0 ||
- !Number.isFinite(deliveryNum) || deliveryNum < 0 ||
- !Number.isFinite(discountNum) || discountNum < 0) {
- return res.status(400).json({ error: 'قيم المبالغ غير صحيحة' });
- }
- const minFee = Number.isFinite(MIN_DELIVERY_FEE) && MIN_DELIVERY_FEE > 0 ? MIN_DELIVERY_FEE : 25;
- const safeFee = Math.max(deliveryNum, minFee);
- const safeTotal = Math.max(0, Math.round((subtotalNum + safeFee - discountNum) * 100) / 100);
-
- const prefix = type === 'errand' ? 'ER-' : 'KH-';
- const orderId = prefix + Math.floor(10000 + Math.random() * 89999);
- const driver = await findFreeDriver(fromDistrictId);
-
- const client = await pool.connect();
- try {
- await client.query('BEGIN');
- const { rows } = await client.query(
- `INSERT INTO orders (
- id, type, customer_id, driver_id, store_name, from_district_id, to_district_id,
- items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes,
- dropoff_lat, dropoff_lng
- ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
- RETURNING *`,
- [
- orderId, type, req.user.id, driver ? driver.id : null,
- storeName || 'مشوار خاص / طرد سريع', fromDistrictId, toDistrictId,
- JSON.stringify(items || []), subtotalNum, safeFee,
- discountNum, safeTotal, paymentMethod || 'cash',
- receiverPhone || null, notes || null,
- dropLat, dropLng
- ]
- );
-
- if (driver) {
- await client.query("UPDATE users SET availability_status='busy' WHERE id=$1", [driver.id]);
- }
- await client.query('COMMIT');
- res.status(201).json({ order: rows[0], assignedDriver: driver });
- } catch (e) {
- await client.query('ROLLBACK');
- res.status(500).json({ error: 'تعذر تسجيل الطلب' });
- } finally {
- client.release();
- }
+let districtsCache = null;
+async function getDistrictsMap() {
+  if (districtsCache) return districtsCache;
+  const { rows } = await pool.query('SELECT * FROM districts');
+  const map = {};
+  rows.forEach(r => { map[r.id] = { id: r.id, name: r.name, zone: Number(r.zone), fee: Number(r.fee) }; });
+  districtsCache = map;
+  return map;
 }
 
-app.post('/v1/orders', auth, (req, res) => createAndDispatch(req, res, 'store'));
-app.post('/v1/errands', auth, (req, res) => createAndDispatch(req, res, 'errand'));
+function computeDeliveryFee(districts, fromId, toId, baseStoreFee) {
+  const from = districts[fromId] || districts['gamel'] || { zone: 1, fee: 15 };
+  const to = districts[toId] || from;
+  const zoneDiff = Math.abs(Number(from.zone) - Number(to.zone));
+  const base = Math.max(MIN_DELIVERY_FEE, Number(baseStoreFee) || 0, Number(to.fee) || 0);
+  return Math.round((base + zoneDiff * 5) * 100) / 100;
+}
 
+function computeDiscount(coupon, deliveryFee, subtotal) {
+  if (!coupon) return 0;
+  if (coupon.type === 'delivery_pct') return Math.round(deliveryFee * (coupon.value / 100));
+  if (coupon.type === 'flat' && subtotal >= (coupon.minSubtotal || 0)) return coupon.value;
+  return 0;
+}
+
+/* شكل المتجر كما يستهلكه التطبيق (نفس شكل بيانات العرض القديمة) */
+function shapeStore(storeRow, items) {
+  const sections = [];
+  const mapped = items.map(it => {
+    const cat = it.section || 'عام';
+    if (!sections.includes(cat)) sections.push(cat);
+    return {
+      id: it.id,
+      cat: cat,
+      name: it.name,
+      desc: it.description || '',
+      price: Number(it.price),
+      popular: it.is_popular === true
+    };
+  });
+  let tags = storeRow.tags;
+  if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch (e) { tags = []; } }
+  return {
+    id: storeRow.id,
+    name: storeRow.name,
+    category: storeRow.category,
+    districtId: storeRow.district_id,
+    image: storeRow.image_url || '',
+    mapsUrl: storeRow.maps_url || '',
+    rating: Number(storeRow.rating || 0),
+    reviews: Number(storeRow.reviews || 0),
+    eta: storeRow.eta || '',
+    etaMin: Number(storeRow.eta_min || 0),
+    baseFee: Number(storeRow.base_fee || 0),
+    isOpen: storeRow.is_open === true,
+    isFeatured: storeRow.is_featured === true,
+    badge: storeRow.badge || '',
+    tags: Array.isArray(tags) ? tags : [],
+    menuCategories: sections,
+    items: mapped,
+    placeholder: storeRow.is_placeholder === true
+  };
+}
+
+/* =========================================================================
+   الصحة والتسجيل
+   ========================================================================= */
+app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 3 }));
+
+app.post('/v1/auth/register', async (req, res) => {
+  try {
+    const {
+      role, name, phone, password,
+      districtId, addressDetails,
+      walletType, walletNumber, alwaysAvailable, vehicle, preferredDistrict
+    } = req.body;
+
+    if (!['customer', 'driver'].includes(role) || !name || !phone || !password) {
+      return res.status(400).json({ error: 'البيانات الأساسية مطلوبة (النوع، الاسم، الهاتف، كلمة المرور)' });
+    }
+    if (role === 'driver' && (!walletType || !walletNumber || !alwaysAvailable)) {
+      return res.status(400).json({ error: 'بيانات المحفظة والتفرغ مطلوبة للكابتن' });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const { rows } = await pool.query(
+      `INSERT INTO users (
+   role, name, phone, password_hash, district_id, address_details,
+   wallet_type, wallet_number, always_available, vehicle, preferred_district, availability_status
+  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+  RETURNING id, role, name, phone, district_id, address_details, wallet_type, wallet_number,
+  always_available, vehicle, preferred_district, availability_status, completed_trips, earned_fees, settled_amount`,
+      [
+        role, name, phone.trim(), hash,
+        districtId || null, addressDetails || null,
+        walletType || null, walletNumber || null, alwaysAvailable || null,
+        vehicle || null, preferredDistrict || null,
+        role === 'driver' ? 'available' : null
+      ]
+    );
+
+    const user = rows[0];
+    res.status(201).json({ token: signUser(user), user });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'رقم الهاتف مسجل بالفعل' });
+    res.status(500).json({ error: 'خطأ في إنشاء الحساب' });
+  }
+});
+
+app.post('/v1/auth/login', async (req, res) => {
+  const { phone, password } = req.body;
+  if (!phone || !password) return res.status(400).json({ error: 'أدخل رقم الهاتف وكلمة المرور' });
+
+  const { rows } = await pool.query('SELECT * FROM users WHERE phone=$1', [phone.trim()]);
+  if (!rows.length) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+
+  const user = rows[0];
+  const ok = await bcrypt.compare(password, user.password_hash);
+  if (!ok) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+
+  delete user.password_hash;
+  res.json({ token: signUser(user), user });
+});
+
+/* =========================================================================
+   المتاجر والمنيو — القراءة عامة (من غير تسجيل دخول)
+   ========================================================================= */
+app.get('/v1/stores', async (req, res) => {
+  try {
+    const storesRes = await pool.query('SELECT * FROM stores ORDER BY sort_order ASC, name ASC');
+    const itemsRes = await pool.query('SELECT * FROM store_items WHERE is_available = TRUE ORDER BY sort_order ASC, name ASC');
+    const byStore = {};
+    itemsRes.rows.forEach(it => {
+      if (!byStore[it.store_id]) byStore[it.store_id] = [];
+      byStore[it.store_id].push(it);
+    });
+    const out = storesRes.rows.map(s => shapeStore(s, byStore[s.id] || []));
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل المتاجر' });
+  }
+});
+
+app.get('/v1/stores/:id/items', async (req, res) => {
+  try {
+    const sRes = await pool.query('SELECT * FROM stores WHERE id=$1', [req.params.id]);
+    if (!sRes.rows.length) return res.status(404).json({ error: 'المتجر غير موجود' });
+    const itemsRes = await pool.query(
+      'SELECT * FROM store_items WHERE store_id=$1 AND is_available = TRUE ORDER BY sort_order ASC, name ASC',
+      [req.params.id]
+    );
+    res.json(shapeStore(sRes.rows[0], itemsRes.rows));
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل المنيو' });
+  }
+});
+
+/* =========================================================================
+   عرض السعر — السيرفر هو اللي بيحسب كل الأرقام من أسعار قاعدة البيانات
+   ========================================================================= */
+async function buildQuote({ storeId, items, toDistrictId, couponCode }) {
+  const districts = await getDistrictsMap();
+  const sRes = await pool.query('SELECT * FROM stores WHERE id=$1', [storeId]);
+  if (!sRes.rows.length) {
+    const err = new Error('المتجر غير موجود');
+    err.status = 404;
+    throw err;
+  }
+  const store = sRes.rows[0];
+  if (store.is_open !== true) {
+    const err = new Error('المتجر مغلق حالياً — جرّب متجر تاني');
+    err.status = 409;
+    throw err;
+  }
+  const wanted = (Array.isArray(items) ? items : [])
+    .map(i => ({ id: String(i.id || ''), qty: Math.floor(Number(i.qty) || 0) }))
+    .filter(i => i.id && i.qty > 0);
+  if (!wanted.length) {
+    const err = new Error('السلة فاضية');
+    err.status = 400;
+    throw err;
+  }
+  const ids = wanted.map(i => i.id);
+  const itemsRes = await pool.query(
+    'SELECT * FROM store_items WHERE store_id=$1 AND is_available = TRUE AND id = ANY($2)',
+    [storeId, ids]
+  );
+  const dbItems = {};
+  itemsRes.rows.forEach(r => { dbItems[r.id] = r; });
+
+  const lines = [];
+  let subtotal = 0;
+  for (const w of wanted) {
+    const dbIt = dbItems[w.id];
+    if (!dbIt) {
+      const err = new Error('صنف غير متاح في هذا المتجر');
+      err.status = 400;
+      throw err;
+    }
+    const price = Number(dbIt.price);
+    const qty = Math.min(99, w.qty);
+    subtotal += price * qty;
+    lines.push({ id: dbIt.id, name: dbIt.name, cat: dbIt.section, price: price, qty: qty });
+  }
+  subtotal = Math.round(subtotal * 100) / 100;
+  const deliveryFee = computeDeliveryFee(districts, store.district_id, toDistrictId, store.base_fee);
+  const code = String(couponCode || '').trim().toUpperCase();
+  const coupon = COUPONS[code] || null;
+  const discount = computeDiscount(coupon, deliveryFee, subtotal);
+  const total = Math.max(0, Math.round((subtotal + deliveryFee - discount) * 100) / 100);
+  return {
+    storeId: store.id,
+    storeName: store.name,
+    fromDistrictId: store.district_id,
+    toDistrictId: toDistrictId,
+    items: lines,
+    subtotal: subtotal,
+    deliveryFee: deliveryFee,
+    discount: discount,
+    total: total,
+    coupon: coupon ? { code: coupon.code, label: coupon.label } : null
+  };
+}
+
+app.post('/v1/orders/quote', auth, async (req, res) => {
+  try {
+    const q = await buildQuote({
+      storeId: req.body.storeId,
+      items: req.body.items,
+      toDistrictId: req.body.toDistrictId,
+      couponCode: req.body.couponCode
+    });
+    res.json(q);
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || 'تعذر حساب الطلب' });
+  }
+});
+
+app.post('/v1/coupons/validate', auth, (req, res) => {
+  const code = String(req.body.code || '').toUpperCase();
+  const subtotal = Number(req.body.subtotal || 0);
+  const found = COUPONS[code];
+  if (found && (!found.minSubtotal || subtotal >= found.minSubtotal)) {
+    return res.json({ valid: true, type: found.type, value: found.value, label: found.label });
+  }
+  res.status(400).json({ valid: false, error: 'كود الخصم غير صالح' });
+});
+
+/* =========================================================================
+   إرسال الطلب للكباتن (عرض / قبول / رفض)
+   ========================================================================= */
+async function offerOrderToDrivers(client, orderId, fromDistrictId, excludeDriverIds) {
+  const exclude = Array.isArray(excludeDriverIds) ? excludeDriverIds : [];
+  const { rows } = await client.query(
+    `SELECT id FROM users
+     WHERE role='driver' AND availability_status='available' AND NOT (id = ANY($2::int[]))
+     ORDER BY (CASE WHEN preferred_district = $1 THEN 0 ELSE 1 END) ASC,
+              completed_trips DESC, id ASC
+     LIMIT $3`,
+    [fromDistrictId || '', exclude, MAX_OFFERS_PER_ORDER]
+  );
+  let offered = 0;
+  for (const r of rows) {
+    const ins = await client.query(
+      `INSERT INTO order_offers (order_id, driver_id, status) VALUES ($1,$2,'offered')
+       ON CONFLICT (order_id, driver_id) DO UPDATE SET status='offered', created_at=NOW(), responded_at=NULL
+       WHERE order_offers.status IN ('expired','rejected')
+       RETURNING id`,
+      [orderId, r.id]
+    );
+    if (ins.rows.length) offered++;
+  }
+  await client.query('UPDATE orders SET dispatch_status=$1 WHERE id=$2', [offered > 0 ? 'offered' : 'waiting', orderId]);
+  return offered;
+}
+
+async function attachDispatch(rows) {
+  if (!Array.isArray(rows) || !rows.length) return rows;
+  const ids = rows.map(r => r.id);
+  const oRes = await pool.query(
+    `SELECT order_id, COUNT(*)::int AS live FROM order_offers
+     WHERE order_id = ANY($1) AND status='offered' AND created_at > NOW() - ($2::int * INTERVAL '1 minute')
+     GROUP BY order_id`,
+    [ids, OFFER_TTL_MINUTES]
+  );
+  const live = {};
+  oRes.rows.forEach(r => { live[r.order_id] = r.live; });
+  return rows.map(r => {
+    const o = Object.assign({}, r);
+    if (r.driver_id) o.dispatch_status = 'accepted';
+    else if (r.order_state === 'cancelled') o.dispatch_status = 'cancelled';
+    else o.dispatch_status = (live[r.id] > 0) ? 'offered' : 'waiting';
+    o.live_offers = live[r.id] || 0;
+    return o;
+  });
+}
+
+async function nextOrderId(client, prefix) {
+  for (let i = 0; i < 12; i++) {
+    const id = prefix + Math.floor(10000 + Math.random() * 89999);
+    const exists = await client.query('SELECT 1 FROM orders WHERE id=$1', [id]);
+    if (!exists.rows.length) return id;
+  }
+  return prefix + Date.now().toString().slice(-6);
+}
+
+async function createOrder(req, res, type) {
+  const b = req.body || {};
+  const dropLatNum = b.dropoff && Number.isFinite(Number(b.dropoff.lat)) ? Number(b.dropoff.lat) : null;
+  const dropLngNum = b.dropoff && Number.isFinite(Number(b.dropoff.lng)) ? Number(b.dropoff.lng) : null;
+  const dropLat = (dropLatNum !== null && Math.abs(dropLatNum) <= 90) ? dropLatNum : null;
+  const dropLng = (dropLngNum !== null && Math.abs(dropLngNum) <= 180) ? dropLngNum : null;
+
+  let storeName, fromDistrictId, toDistrictId, itemsJson, subtotal, deliveryFee, discount, total, storeId;
+
+  try {
+    if (type === 'store') {
+      // كل الأرقام من قاعدة البيانات، ولا حاجة لأي مبلغ قادم من التطبيق
+      const quote = await buildQuote({
+        storeId: b.storeId,
+        items: b.items,
+        toDistrictId: b.toDistrictId,
+        couponCode: b.couponCode
+      });
+      storeName = quote.storeName;
+      storeId = quote.storeId;
+      fromDistrictId = quote.fromDistrictId;
+      toDistrictId = quote.toDistrictId;
+      itemsJson = quote.items;
+      subtotal = quote.subtotal;
+      deliveryFee = quote.deliveryFee;
+      discount = quote.discount;
+      total = quote.total;
+    } else {
+      const districts = await getDistrictsMap();
+      fromDistrictId = String(b.fromDistrictId || 'gamel');
+      toDistrictId = String(b.toDistrictId || 'marwa');
+      const budget = parseMoney(b.budget !== undefined ? b.budget : b.subtotal);
+      if (!Number.isFinite(budget) || budget < 0) return res.status(400).json({ error: 'قيمة المشتريات غير صحيحة' });
+      storeName = 'مشوار خاص / طرد سريع';
+      storeId = null;
+      itemsJson = [{ id: 'errand', name: String(b.description || 'مشوار خاص').slice(0, 300), qty: 1, price: budget }];
+      subtotal = Math.round(budget * 100) / 100;
+      deliveryFee = computeDeliveryFee(districts, fromDistrictId, toDistrictId, 20);
+      discount = 0;
+      total = Math.max(0, Math.round((subtotal + deliveryFee) * 100) / 100);
+    }
+  } catch (e) {
+    return res.status(e.status || 500).json({ error: e.message || 'تعذر تجهيز الطلب' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const orderId = await nextOrderId(client, type === 'errand' ? 'ER-' : 'KH-');
+    const ins = await client.query(
+      `INSERT INTO orders (
+   id, type, customer_id, driver_id, store_id, store_name, from_district_id, to_district_id,
+   items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes,
+   dropoff_lat, dropoff_lng, status_step, dispatch_status, order_state
+  ) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,'waiting','active')
+  RETURNING *`,
+      [
+        orderId, type, req.user.id, storeId, storeName, fromDistrictId, toDistrictId,
+        JSON.stringify(itemsJson || []), subtotal, deliveryFee, discount, total,
+        b.paymentMethod || 'cash', b.receiverPhone || null, b.notes || null,
+        dropLat, dropLng
+      ]
+    );
+    // الطلب بيوصل للكباتن المتاحين، ومحدش بياخده من غير ما يقبله
+    const offered = await offerOrderToDrivers(client, orderId, fromDistrictId, []);
+    await client.query('COMMIT');
+    const presented = (await attachDispatch([ins.rows[0]]))[0];
+    res.status(201).json({ order: presented, dispatch: { status: presented.dispatch_status, offeredTo: offered } });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر تسجيل الطلب' });
+  } finally {
+    client.release();
+  }
+}
+
+app.post('/v1/orders', auth, (req, res) => {
+  if (req.user.role !== 'customer') return res.status(403).json({ error: 'الطلب متاح لحساب عميل فقط' });
+  return createOrder(req, res, 'store');
+});
+
+app.post('/v1/errands', auth, (req, res) => {
+  if (req.user.role !== 'customer') return res.status(403).json({ error: 'الطلب متاح لحساب عميل فقط' });
+  return createOrder(req, res, 'errand');
+});
+
+/* =========================================================================
+   الطلبات: قراءة، تتبع، إلغاء
+   ========================================================================= */
 app.get('/v1/orders', auth, async (req, res) => {
- if (req.user.role === 'admin') {
- const { rows } = await pool.query(
- `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
- FROM orders o LEFT JOIN users d ON o.driver_id = d.id ORDER BY o.created_at DESC`
- );
- return res.json(rows);
- }
- const col = req.user.role === 'driver' ? 'driver_id' : 'customer_id';
- const { rows } = await pool.query(`SELECT * FROM orders WHERE ${col}=$1 ORDER BY created_at DESC`, [req.user.id]);
- res.json(rows);
+  try {
+    if (req.user.role === 'admin') {
+      const { rows } = await pool.query(
+        `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+         FROM orders o LEFT JOIN users d ON o.driver_id = d.id ORDER BY o.created_at DESC LIMIT 200`
+      );
+      return res.json(await attachDispatch(rows));
+    }
+    const col = req.user.role === 'driver' ? 'driver_id' : 'customer_id';
+    const { rows } = await pool.query(
+      `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+       FROM orders o LEFT JOIN users d ON o.driver_id = d.id
+       WHERE o.${col}=$1 ORDER BY o.created_at DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.json(await attachDispatch(rows));
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل الطلبات' });
+  }
 });
 
 app.get('/v1/orders/:id/track', auth, async (req, res) => {
- const { rows } = await pool.query(
- `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
- FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
- [req.params.id]
- );
- if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
- const order = rows[0];
- const allowed = req.user.role === 'admin'
- || order.customer_id === req.user.id
- || order.driver_id === req.user.id;
- if (!allowed) return res.status(403).json({ error: 'غير مصرح لك' });
- res.json(order);
+  const { rows } = await pool.query(
+    `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+     FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
+    [req.params.id]
+  );
+  if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
+  const order = rows[0];
+  const allowed = req.user.role === 'admin'
+    || order.customer_id === req.user.id
+    || order.driver_id === req.user.id;
+  if (!allowed) return res.status(403).json({ error: 'غير مصرح لك' });
+  const presented = (await attachDispatch([order]))[0];
+  // رقم الكابتن بيوصل لصاحب الطلب فقط، وبعد ما كابتن فعلاً يقبل الطلب
+  if (!presented.driver_id) {
+    delete presented.driver_phone;
+    delete presented.driver_name;
+    delete presented.driver_vehicle;
+  }
+  res.json(presented);
 });
 
-// الكابتن بيبعت موقعه الحالي على الطلب، والعميل بيقراه من /orders/:id/track
+app.post('/v1/orders/:id/cancel', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (req.user.role !== 'admin' && order.customer_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'غير مصرح لك بإلغاء هذا الطلب' });
+    }
+    if (order.order_state === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ملغي بالفعل' });
+    }
+    if (Number(order.status_step) >= 2) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الكابتن في الطريق — مش هينفع تلغي الطلب دلوقتي' });
+    }
+    await client.query(
+      `UPDATE orders SET order_state='cancelled', cancelled_at=NOW(), dispatch_status='cancelled' WHERE id=$1`,
+      [order.id]
+    );
+    await client.query(
+      `UPDATE order_offers SET status='cancelled', responded_at=NOW() WHERE order_id=$1 AND status='offered'`,
+      [order.id]
+    );
+    if (order.driver_id) {
+      const left = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM orders WHERE driver_id=$1 AND id<>$2 AND status_step<3 AND order_state='active'`,
+        [order.driver_id, order.id]
+      );
+      if (left.rows[0].cnt === 0) {
+        await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [order.driver_id]);
+      }
+    }
+    await client.query('COMMIT');
+    const fresh = await pool.query(
+      `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+       FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
+      [order.id]
+    );
+    res.json({ ok: true, order: (await attachDispatch(fresh.rows))[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر إلغاء الطلب' });
+  } finally {
+    client.release();
+  }
+});
+
+/* =========================================================================
+   الكابتن: العروض الجديدة، القبول، الرفض
+   ========================================================================= */
+app.get('/v1/driver/offers', auth, requireRole('driver'), async (req, res) => {
+  try {
+    // العروض اللي عدّت مدتها بتتقفل، والطلب بيرجع "بانتظار كابتن"
+    await pool.query(
+      `UPDATE order_offers SET status='expired', responded_at=NOW()
+       WHERE driver_id=$1 AND status='offered' AND created_at <= NOW() - ($2::int * INTERVAL '1 minute')`,
+      [req.user.id, OFFER_TTL_MINUTES]
+    );
+    const { rows } = await pool.query(
+      `SELECT o.*, s.name AS store_display_name
+       FROM order_offers f
+       JOIN orders o ON o.id = f.order_id
+       LEFT JOIN stores s ON s.id = o.store_id
+       WHERE f.driver_id=$1 AND f.status='offered' AND o.driver_id IS NULL AND o.order_state='active'
+       ORDER BY f.created_at DESC`,
+      [req.user.id]
+    );
+    const offers = await attachDispatch(rows);
+    res.json(offers);
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل الطلبات الجديدة' });
+  }
+});
+
+app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (order.order_state === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب اتلغى من العميل' });
+    }
+    if (order.driver_id) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب اتقبل من كابتن تاني' });
+    }
+    const fRes = await client.query(
+      'SELECT * FROM order_offers WHERE order_id=$1 AND driver_id=$2 FOR UPDATE',
+      [order.id, req.user.id]
+    );
+    if (!fRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'العرض ده مش متاح ليك' });
+    }
+    const offer = fRes.rows[0];
+    const ageMin = (Date.now() - new Date(offer.created_at).getTime()) / 60000;
+    if (offer.status !== 'offered' || ageMin > OFFER_TTL_MINUTES) {
+      await client.query("UPDATE order_offers SET status='expired', responded_at=NOW() WHERE id=$1", [offer.id]);
+      await client.query('COMMIT');
+      return res.status(409).json({ error: 'انتهت صلاحية العرض — استنى الطلب الجاي' });
+    }
+    await client.query(
+      `UPDATE orders SET driver_id=$1, dispatch_status='accepted', accepted_at=NOW() WHERE id=$2`,
+      [req.user.id, order.id]
+    );
+    await client.query("UPDATE order_offers SET status='accepted', responded_at=NOW() WHERE id=$1", [offer.id]);
+    await client.query(
+      `UPDATE order_offers SET status='expired', responded_at=NOW()
+       WHERE order_id=$1 AND status='offered' AND driver_id<>$2`,
+      [order.id, req.user.id]
+    );
+    await client.query("UPDATE users SET availability_status='busy' WHERE id=$1 AND role='driver'", [req.user.id]);
+    await client.query('COMMIT');
+
+    const fresh = await pool.query(
+      `SELECT o.*, d.name AS driver_name, d.phone AS driver_phone, d.vehicle AS driver_vehicle
+       FROM orders o LEFT JOIN users d ON o.driver_id = d.id WHERE o.id=$1`,
+      [order.id]
+    );
+    res.json({ ok: true, order: (await attachDispatch(fresh.rows))[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر قبول الطلب' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/v1/orders/:id/reject', auth, requireRole('driver'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    const fRes = await client.query(
+      'SELECT * FROM order_offers WHERE order_id=$1 AND driver_id=$2 FOR UPDATE',
+      [order.id, req.user.id]
+    );
+    if (!fRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'العرض ده مش متاح ليك' });
+    }
+    await client.query(
+      "UPDATE order_offers SET status='rejected', responded_at=NOW() WHERE id=$1 AND status='offered'",
+      [fRes.rows[0].id]
+    );
+
+    let dispatchStatus = order.dispatch_status;
+    if (!order.driver_id && order.order_state === 'active') {
+      const liveRes = await client.query(
+        `SELECT COUNT(*)::int AS live FROM order_offers
+         WHERE order_id=$1 AND status='offered' AND created_at > NOW() - ($2::int * INTERVAL '1 minute')`,
+        [order.id, OFFER_TTL_MINUTES]
+      );
+      if (liveRes.rows[0].live === 0) {
+        // مفيش كابتن تاني شايف الطلب — بنعرضه على الباقيين، ولو مفيش حد بيرجع "بانتظار كابتن"
+        const rejRes = await client.query(
+          "SELECT driver_id FROM order_offers WHERE order_id=$1 AND status IN ('rejected','accepted','expired','cancelled')",
+          [order.id]
+        );
+        const exclude = rejRes.rows.map(r => r.driver_id);
+        const offered = await offerOrderToDrivers(client, order.id, order.from_district_id, exclude);
+        dispatchStatus = offered > 0 ? 'offered' : 'waiting';
+      }
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, orderId: order.id, dispatchStatus: dispatchStatus });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر رفض الطلب' });
+  } finally {
+    client.release();
+  }
+});
+
+/* =========================================================================
+   موقع الكابتن وحالة الطلب
+   ========================================================================= */
 app.post('/v1/drivers/location', auth, async (req, res) => {
- const { orderId, lat, lng } = req.body || {};
- const latNum = Number(lat);
- const lngNum = Number(lng);
- if (!orderId) return res.status(400).json({ error: 'رقم الطلب مطلوب' });
- if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || Math.abs(latNum) > 90 || Math.abs(lngNum) > 180) {
- return res.status(400).json({ error: 'إحداثيات غير صحيحة' });
- }
- const { rows } = await pool.query('SELECT id, driver_id, status_step FROM orders WHERE id=$1', [orderId]);
- if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
- const order = rows[0];
- if (req.user.role !== 'admin' && order.driver_id !== req.user.id) {
- return res.status(403).json({ error: 'غير مصرح لك' });
- }
- if (Number(order.status_step) >= 3) return res.status(409).json({ error: 'الطلب مكتمل بالفعل' });
- await pool.query(
- 'UPDATE orders SET driver_lat=$1, driver_lng=$2, driver_location_at=NOW() WHERE id=$3',
- [latNum, lngNum, orderId]
- );
- res.json({ ok: true, orderId, lat: latNum, lng: lngNum });
+  const { orderId, lat, lng } = req.body || {};
+  const latNum = Number(lat);
+  const lngNum = Number(lng);
+  if (!orderId) return res.status(400).json({ error: 'رقم الطلب مطلوب' });
+  if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || Math.abs(latNum) > 90 || Math.abs(lngNum) > 180) {
+    return res.status(400).json({ error: 'إحداثيات غير صحيحة' });
+  }
+  const { rows } = await pool.query('SELECT id, driver_id, status_step FROM orders WHERE id=$1', [orderId]);
+  if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
+  const order = rows[0];
+  if (req.user.role !== 'admin' && order.driver_id !== req.user.id) {
+    return res.status(403).json({ error: 'غير مصرح لك' });
+  }
+  if (Number(order.status_step) >= 3) return res.status(409).json({ error: 'الطلب مكتمل بالفعل' });
+  await pool.query(
+    'UPDATE orders SET driver_lat=$1, driver_lng=$2, driver_location_at=NOW() WHERE id=$3',
+    [latNum, lngNum, orderId]
+  );
+  res.json({ ok: true, orderId, lat: latNum, lng: lngNum });
 });
 
 app.patch('/v1/orders/:id/status', auth, async (req, res) => {
- const nextStep = Number(req.body.statusStep);
- if (isNaN(nextStep) || nextStep < 0 || nextStep > 3) return res.status(400).json({ error: 'حالة غير صالحة' });
+  const nextStep = Number(req.body.statusStep);
+  if (isNaN(nextStep) || nextStep < 0 || nextStep > 3) return res.status(400).json({ error: 'حالة غير صالحة' });
 
- const client = await pool.connect();
- try {
- await client.query('BEGIN');
- const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
- if (!oRes.rows.length) {
- await client.query('ROLLBACK');
- return res.status(404).json({ error: 'الطلب غير موجود' });
- }
- const order = oRes.rows[0];
- if (req.user.role === 'customer') {
- await client.query('ROLLBACK');
- return res.status(403).json({ error: 'فقط الكابتن أو الإدارة يمكنهم تغيير حالة الطلب' });
- }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (req.user.role === 'customer') {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'فقط الكابتن أو الإدارة يمكنهم تغيير حالة الطلب' });
+    }
+    if (req.user.role === 'driver' && order.driver_id !== req.user.id) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'الطلب ده مش مسند ليك' });
+    }
+    if (order.order_state === 'cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'الطلب ملغي' });
+    }
 
- await client.query('UPDATE orders SET status_step=$1 WHERE id=$2', [nextStep, order.id]);
+    await client.query('UPDATE orders SET status_step=$1 WHERE id=$2', [nextStep, order.id]);
 
- let report = null;
- if (nextStep === 3 && !order.settled_to_ledger && order.driver_id) {
- const fee = Number(order.delivery_fee || 0);
- const drvRes = await client.query(
- `UPDATE users
- SET completed_trips = completed_trips + 1,
- earned_fees = earned_fees + $1
- WHERE id=$2
- RETURNING *`,
- [fee, order.driver_id]
- );
- const drv = drvRes.rows[0];
+    let report = null;
+    if (nextStep === 3) {
+      await client.query("UPDATE orders SET order_state='completed' WHERE id=$1", [order.id]);
+    }
+    if (nextStep === 3 && !order.settled_to_ledger && order.driver_id) {
+      const fee = Number(order.delivery_fee || 0);
+      const drvRes = await client.query(
+        `UPDATE users
+         SET completed_trips = completed_trips + 1,
+         earned_fees = earned_fees + $1
+         WHERE id=$2
+         RETURNING *`,
+        [fee, order.driver_id]
+      );
+      const drv = drvRes.rows[0];
 
- const activeLeft = await client.query(
- 'SELECT COUNT(*)::int AS cnt FROM orders WHERE driver_id=$1 AND id<>$2 AND status_step<3',
- [drv.id, order.id]
- );
- if (activeLeft.rows[0].cnt === 0) {
- await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [drv.id]);
- }
+      const activeLeft = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM orders
+         WHERE driver_id=$1 AND id<>$2 AND status_step<3 AND order_state='active'`,
+        [drv.id, order.id]
+      );
+      if (activeLeft.rows[0].cnt === 0) {
+        await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [drv.id]);
+      }
 
- const netTotal = Math.round(Number(drv.earned_fees) * (1 - DEFAULT_COMMISSION / 100));
- const totalDue = Math.max(0, netTotal - Number(drv.settled_amount));
- const driverCut = Math.round(fee * (1 - DEFAULT_COMMISSION / 100));
+      const netTotal = Math.round(Number(drv.earned_fees) * (1 - DEFAULT_COMMISSION / 100));
+      const totalDue = Math.max(0, netTotal - Number(drv.settled_amount));
+      const driverCut = Math.round(fee * (1 - DEFAULT_COMMISSION / 100));
 
- const rptRes = await client.query(
- `INSERT INTO admin_reports (
- order_id, driver_id, driver_name, wallet_type, wallet_number,
- delivery_fee, driver_cut, total_trips_after, total_due_after
- ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
- [
- order.id, drv.id, drv.name, drv.wallet_type, drv.wallet_number,
- fee, driverCut, drv.completed_trips, totalDue
- ]
- );
- report = rptRes.rows[0];
+      const rptRes = await client.query(
+        `INSERT INTO admin_reports (
+   order_id, driver_id, driver_name, wallet_type, wallet_number,
+   delivery_fee, driver_cut, total_trips_after, total_due_after
+  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [
+          order.id, drv.id, drv.name, drv.wallet_type, drv.wallet_number,
+          fee, driverCut, drv.completed_trips, totalDue
+        ]
+      );
+      report = rptRes.rows[0];
 
- await client.query('UPDATE orders SET settled_to_ledger=TRUE WHERE id=$1', [order.id]);
- }
+      await client.query('UPDATE orders SET settled_to_ledger=TRUE WHERE id=$1', [order.id]);
+    }
 
- await client.query('COMMIT');
- res.json({ ok: true, orderId: order.id, statusStep: nextStep, report });
- } catch (e) {
- await client.query('ROLLBACK');
- res.status(500).json({ error: 'فشل تحديث الحالة' });
- } finally {
- client.release();
- }
+    await client.query('COMMIT');
+    res.json({ ok: true, orderId: order.id, statusStep: nextStep, report });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'فشل تحديث الحالة' });
+  } finally {
+    client.release();
+  }
 });
 
+/* =========================================================================
+   الكباتن
+   ========================================================================= */
 app.get('/v1/drivers', auth, requireRole('admin'), async (req, res) => {
- const { rows } = await pool.query(
- `SELECT id, name, phone, wallet_type, wallet_number, always_available, vehicle,
+  const { rows } = await pool.query(
+    `SELECT id, name, phone, wallet_type, wallet_number, always_available, vehicle,
  preferred_district, availability_status, completed_trips, earned_fees, settled_amount
  FROM users WHERE role='driver' ORDER BY availability_status='available' DESC, id DESC`
- );
- res.json(rows);
+  );
+  res.json(rows);
 });
 
+// من غير أرقام هواتف — الرقم بيظهر للعميل بس بعد ما الكابتن يقبل طلبه
 app.get('/v1/drivers/available', auth, async (req, res) => {
- const district = String(req.query.district || '').trim();
- // كل كباتن الخارجة المتاحين: الأقرب لحي الطلب الأول، وبعدهم أي كابتن متاح في المدينة
- const { rows } = await pool.query(
- `SELECT id, name, vehicle, preferred_district, completed_trips
+  const district = String(req.query.district || '').trim();
+  const { rows } = await pool.query(
+    `SELECT id, name, vehicle, preferred_district, completed_trips
  FROM users WHERE role='driver' AND availability_status='available'
  ORDER BY (CASE WHEN $1 <> '' AND preferred_district = $1 THEN 0 ELSE 1 END) ASC,
  completed_trips DESC, id ASC`,
- [district]
- );
- res.json(rows);
+    [district]
+  );
+  res.json(rows);
 });
 
 app.patch('/v1/drivers/:id/status', auth, async (req, res) => {
- const { status } = req.body;
- if (!['available', 'busy', 'offline'].includes(status)) return res.status(400).json({ error: 'حالة غير صحيحة' });
- if (req.user.role !== 'admin' && req.user.id !== Number(req.params.id)) {
- return res.status(403).json({ error: 'غير مصرح لك' });
- }
- await pool.query('UPDATE users SET availability_status=$1 WHERE id=$2 AND role=$3', [status, req.params.id, 'driver']);
- res.json({ ok: true, status });
+  const { status } = req.body;
+  if (!['available', 'busy', 'offline'].includes(status)) return res.status(400).json({ error: 'حالة غير صحيحة' });
+  if (req.user.role !== 'admin' && req.user.id !== Number(req.params.id)) {
+    return res.status(403).json({ error: 'غير مصرح لك' });
+  }
+  await pool.query('UPDATE users SET availability_status=$1 WHERE id=$2 AND role=$3', [status, req.params.id, 'driver']);
+  res.json({ ok: true, status });
 });
 
+/* =========================================================================
+   الإدارة
+   ========================================================================= */
 app.post('/v1/admin/dispatch', auth, requireRole('admin'), async (req, res) => {
- const { orderId, driverId } = req.body;
- await pool.query('UPDATE orders SET driver_id=$1 WHERE id=$2', [driverId || null, orderId]);
- if (driverId) {
- await pool.query("UPDATE users SET availability_status='busy' WHERE id=$1 AND role='driver'", [driverId]);
- }
- res.json({ ok: true });
+  const { orderId, driverId } = req.body;
+  if (!orderId) return res.status(400).json({ error: 'رقم الطلب مطلوب' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [orderId]);
+    if (!oRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'الطلب غير موجود' });
+    }
+    const order = oRes.rows[0];
+    if (driverId) {
+      await client.query(
+        `UPDATE orders SET driver_id=$1, dispatch_status='accepted', accepted_at=NOW() WHERE id=$2`,
+        [driverId, orderId]
+      );
+      await client.query(
+        `UPDATE order_offers SET status='expired', responded_at=NOW() WHERE order_id=$1 AND status='offered'`,
+        [orderId]
+      );
+      await client.query("UPDATE users SET availability_status='busy' WHERE id=$1 AND role='driver'", [driverId]);
+      await client.query('COMMIT');
+      return res.json({ ok: true, assigned: true });
+    }
+    await client.query(
+      "UPDATE orders SET driver_id=NULL, dispatch_status='waiting' WHERE id=$1",
+      [orderId]
+    );
+    const offered = await offerOrderToDrivers(client, orderId, order.from_district_id, []);
+    await client.query('COMMIT');
+    res.json({ ok: true, assigned: false, offeredTo: offered });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'تعذر تنفيذ الإسناد' });
+  } finally {
+    client.release();
+  }
 });
 
 app.get('/v1/admin/reports/delivered', auth, requireRole('admin'), async (req, res) => {
- const { rows } = await pool.query('SELECT * FROM admin_reports ORDER BY created_at DESC LIMIT 100');
- res.json(rows);
+  const { rows } = await pool.query('SELECT * FROM admin_reports ORDER BY created_at DESC LIMIT 100');
+  res.json(rows);
 });
 
 app.patch('/v1/admin/reports/read', auth, requireRole('admin'), async (req, res) => {
- await pool.query('UPDATE admin_reports SET is_read=TRUE WHERE is_read=FALSE');
- res.json({ ok: true });
+  await pool.query('UPDATE admin_reports SET is_read=TRUE WHERE is_read=FALSE');
+  res.json({ ok: true });
 });
 
 app.get('/v1/admin/finance/ledger', auth, requireRole('admin'), async (req, res) => {
- const drivers = await pool.query(
- `SELECT id, name, wallet_type, wallet_number, completed_trips, earned_fees, settled_amount
+  const drivers = await pool.query(
+    `SELECT id, name, wallet_type, wallet_number, completed_trips, earned_fees, settled_amount
  FROM users WHERE role='driver'`
- );
- const settlements = await pool.query('SELECT * FROM settlements ORDER BY created_at DESC LIMIT 100');
- res.json({ commissionPct: DEFAULT_COMMISSION, drivers: drivers.rows, settlements: settlements.rows });
+  );
+  const settlements = await pool.query('SELECT * FROM settlements ORDER BY created_at DESC LIMIT 100');
+  res.json({ commissionPct: DEFAULT_COMMISSION, drivers: drivers.rows, settlements: settlements.rows });
 });
 
 app.post('/v1/admin/finance/settle', auth, requireRole('admin'), async (req, res) => {
- const { driverId, amount } = req.body;
- const drvRes = await pool.query('SELECT * FROM users WHERE id=$1 AND role=$2', [driverId, 'driver']);
- if (!drvRes.rows.length) return res.status(404).json({ error: 'الكابتن غير موجود' });
- const drv = drvRes.rows[0];
- const settleAmt = Number(amount || 0);
- if (settleAmt <= 0) return res.status(400).json({ error: 'المبلغ غير صحيح' });
+  const { driverId, amount } = req.body;
+  const drvRes = await pool.query('SELECT * FROM users WHERE id=$1 AND role=$2', [driverId, 'driver']);
+  if (!drvRes.rows.length) return res.status(404).json({ error: 'الكابتن غير موجود' });
+  const drv = drvRes.rows[0];
+  const settleAmt = Number(amount || 0);
+  if (settleAmt <= 0) return res.status(400).json({ error: 'المبلغ غير صحيح' });
 
- await pool.query('UPDATE users SET settled_amount = settled_amount + $1 WHERE id=$2', [settleAmt, driverId]);
- const sRes = await pool.query(
- 'INSERT INTO settlements (driver_id, driver_name, wallet_type, wallet_number, amount) VALUES ($1,$2,$3,$4,$5) RETURNING *',
- [drv.id, drv.name, drv.wallet_type, drv.wallet_number, settleAmt]
- );
- res.json({ ok: true, settlement: sRes.rows[0] });
+  await pool.query('UPDATE users SET settled_amount = settled_amount + $1 WHERE id=$2', [settleAmt, driverId]);
+  const sRes = await pool.query(
+    'INSERT INTO settlements (driver_id, driver_name, wallet_type, wallet_number, amount) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+    [drv.id, drv.name, drv.wallet_type, drv.wallet_number, settleAmt]
+  );
+  res.json({ ok: true, settlement: sRes.rows[0] });
 });
 
-// حذف بيانات الاختبار المعروفة فقط — للإدارة وحدها
+/* تحميل بيانات المتاجر الحقيقية — استبدال كامل، تغيير بيانات مش كود */
+app.post('/v1/admin/stores/import', auth, requireRole('admin'), async (req, res) => {
+  const stores = req.body && Array.isArray(req.body.stores) ? req.body.stores : null;
+  if (!stores || !stores.length) return res.status(400).json({ error: 'ابعت مصفوفة stores فيها متجر واحد على الأقل' });
+  try {
+    const counts = await importStores(stores);
+    districtsCache = null;
+    res.json({ ok: true, stores: counts.stores, items: counts.items, placeholder: stores.filter(s => s && s.placeholder === true).length });
+  } catch (e) {
+    res.status(500).json({ error: 'تعذر تحميل بيانات المتاجر' });
+  }
+});
+
+/* حذف بيانات الاختبار المعروفة فقط — للإدارة وحدها */
 const TEST_PHONES = ['01000000001', '01000000002'];
 const TEST_ORDER_IDS = ['KH-47150', 'KH-54196', 'ER-73237', 'KH-68834'];
 
 app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, res) => {
- const client = await pool.connect();
- try {
- await client.query('BEGIN');
- const usersRes = await client.query(
- 'SELECT id FROM users WHERE phone = ANY($1) AND role <> $2',
- [TEST_PHONES, 'admin']
- );
- const ids = usersRes.rows.map((r) => r.id);
- const reports = await client.query(
- 'DELETE FROM admin_reports WHERE order_id = ANY($1) OR driver_id = ANY($2)',
- [TEST_ORDER_IDS, ids]
- );
- const orders = await client.query(
- 'DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
- [TEST_ORDER_IDS, ids, ids]
- );
- const settlements = await client.query(
- 'DELETE FROM settlements WHERE driver_id = ANY($1)',
- [ids]
- );
- const users = await client.query('DELETE FROM users WHERE id = ANY($1)', [ids]);
- await client.query('COMMIT');
- res.json({
- ok: true,
- deletedOrders: orders.rowCount,
- deletedReports: reports.rowCount,
- deletedSettlements: settlements.rowCount,
- deletedUsers: users.rowCount,
- removedPhones: TEST_PHONES,
- removedOrderIds: TEST_ORDER_IDS
- });
- } catch (e) {
- await client.query('ROLLBACK');
- res.status(500).json({ error: 'فشل حذف بيانات الاختبار' });
- } finally {
- client.release();
- }
-});
-
-app.post('/v1/coupons/validate', auth, (req, res) => {
- const code = String(req.body.code || '').toUpperCase();
- const subtotal = Number(req.body.subtotal || 0);
- if (code === 'KHARGA15') return res.json({ valid: true, type: 'delivery_pct', value: 100 });
- if (code === 'WAHA20' && subtotal >= 100) return res.json({ valid: true, type: 'flat', value: 20 });
- res.status(400).json({ valid: false, error: 'كود الخصم غير صالح' });
+  const extraPhones = Array.isArray(req.body && req.body.phones) ? req.body.phones : [];
+  const extraOrderIds = Array.isArray(req.body && req.body.orderIds) ? req.body.orderIds : [];
+  const phones = TEST_PHONES.concat(extraPhones);
+  const orderIds = TEST_ORDER_IDS.concat(extraOrderIds);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const usersRes = await client.query(
+      'SELECT id FROM users WHERE phone = ANY($1) AND role <> $2',
+      [phones, 'admin']
+    );
+    const ids = usersRes.rows.map((r) => r.id);
+    const reports = await client.query(
+      'DELETE FROM admin_reports WHERE order_id = ANY($1) OR driver_id = ANY($2)',
+      [orderIds, ids]
+    );
+    const offers = await client.query(
+      'DELETE FROM order_offers WHERE order_id = ANY($1) OR driver_id = ANY($2)',
+      [orderIds, ids]
+    );
+    const orders = await client.query(
+      'DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
+      [orderIds, ids, ids]
+    );
+    const settlements = await client.query(
+      'DELETE FROM settlements WHERE driver_id = ANY($1)',
+      [ids]
+    );
+    const users = await client.query('DELETE FROM users WHERE id = ANY($1)', [ids]);
+    await client.query('COMMIT');
+    res.json({
+      ok: true,
+      deletedOrders: orders.rowCount,
+      deletedOffers: offers.rowCount,
+      deletedReports: reports.rowCount,
+      deletedSettlements: settlements.rowCount,
+      deletedUsers: users.rowCount,
+      removedPhones: phones,
+      removedOrderIds: orderIds
+    });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'فشل حذف بيانات الاختبار' });
+  } finally {
+    client.release();
+  }
 });
 
 const PORT = process.env.PORT || 3000;
 initDB().then(() => {
- app.listen(PORT, () => console.log(`Wasalni Kharga API running on port ${PORT}`));
+  app.listen(PORT, () => console.log(`Wasalni Kharga API running on port ${PORT}`));
 }).catch(err => {
- console.error('DB Init Failed:', err);
- process.exit(1);
+  console.error('DB Init Failed:', err);
+  process.exit(1);
 });
