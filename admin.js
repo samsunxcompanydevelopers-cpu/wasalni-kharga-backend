@@ -14,11 +14,11 @@ const SETTING_DEFAULTS = {
   commission_mode: 'per_amount',
   commission_value: '5',
   commission_base: '30',
-  // مين اللي بيدفع عمولة التطبيق — لسه محتاج تأكيد من صاحب التطبيق
+  // العمولة بتتخصم من رسم التوصيل: صاحب التطبيق أكد كده
   commission_payer: 'driver',
   // التحويلات مقفولة لحد ما صاحب التطبيق يوافق على طريقة التحويل
   payouts_enabled: 'false',
-  min_delivery_fee: '25',
+  min_delivery_fee: '30',
   max_delivery_fee: '30'
 };
 
@@ -90,8 +90,9 @@ async function settingsMap(pool) {
   return out;
 }
 
-function commissionFor(orderValue, rate) {
-  const v = Number(orderValue) || 0;
+/* العمولة بتتحسب على رسم التوصيل (مش على قيمة الطلب) */
+function commissionFor(deliveryFee, rate) {
+  const v = Number(deliveryFee) || 0;
   const value = Number(rate.value) || 0;
   if (rate.mode === 'percent') return round2((v * value) / 100);
   if (rate.mode === 'fixed') return round2(value);
@@ -103,9 +104,9 @@ function commissionFor(orderValue, rate) {
 }
 
 function rateLabel(rate) {
-  if (rate.mode === 'percent') return rate.value + '% من قيمة الطلب';
+  if (rate.mode === 'percent') return rate.value + '% من رسم التوصيل';
   if (rate.mode === 'fixed') return rate.value + ' ج.م لكل رحلة';
-  return rate.value + ' ج.م لكل ' + rate.base + ' ج.م من قيمة الطلب';
+  return rate.value + ' ج.م لكل ' + rate.base + ' ج.م من رسم التوصيل';
 }
 
 async function loadRateHistory(pool) {
@@ -219,20 +220,25 @@ function router(pool) {
       let commission = 0;
       let tripFees = 0;
       let tripValue = 0;
+      let driverShare = 0;
       const perDay = {};
       for (const t of tripRows.rows) {
         const rate = rateAt(history, currentRate, t.created_at);
         const value = Number(t.order_value || 0);
-        const cut = commissionFor(value, rate);
+        const fee = Number(t.delivery_fee || 0);
+        const cut = commissionFor(fee, rate);
+        const share = round2(Math.max(0, fee - cut));
         commission += cut;
-        tripFees += Number(t.delivery_fee || 0);
+        driverShare += share;
+        tripFees += fee;
         tripValue += value;
         const day = new Date(t.created_at).toISOString().slice(0, 10);
-        if (!perDay[day]) perDay[day] = { day, trips: 0, value: 0, fees: 0, commission: 0 };
+        if (!perDay[day]) perDay[day] = { day, trips: 0, value: 0, fees: 0, commission: 0, driver_share: 0 };
         perDay[day].trips += 1;
         perDay[day].value = round2(perDay[day].value + value);
-        perDay[day].fees = round2(perDay[day].fees + Number(t.delivery_fee || 0));
+        perDay[day].fees = round2(perDay[day].fees + fee);
         perDay[day].commission = round2(perDay[day].commission + cut);
+        perDay[day].driver_share = round2(perDay[day].driver_share + share);
       }
 
       const payoutsAgg = await pool.query(
@@ -255,14 +261,16 @@ function router(pool) {
       res.json({
         range: { from, to },
         rate: { mode: currentRate.mode, value: currentRate.value, base: currentRate.base, label: rateLabel(currentRate) },
-        payer: { value: settings.commission_payer, confirmed: false },
+        payer: { value: settings.commission_payer, confirmed: true, note: 'بتتخصم من رسم التوصيل' },
+        limits: { min: Number(settings.min_delivery_fee), max: Number(settings.max_delivery_fee) },
         payouts_enabled: settings.payouts_enabled === 'true',
         orders: ordersAgg.rows[0],
         trips: {
           count: tripRows.rows.length,
           order_value: round2(tripValue),
           delivery_fees: round2(tripFees),
-          commission: round2(commission)
+          commission: round2(commission),
+          driver_share: round2(driverShare)
         },
         payouts: { amount: Number(payoutsAgg.rows[0].paid), count: payoutsAgg.rows[0].count },
         captains: captains.rows[0],
@@ -307,15 +315,18 @@ function router(pool) {
          ORDER BY r.created_at DESC LIMIT ${limit}`,
         params
       );
-      let totals = { trips: 0, order_value: 0, delivery_fees: 0, commission: 0 };
+      let totals = { trips: 0, order_value: 0, delivery_fees: 0, commission: 0, driver_share: 0 };
       const trips = rows.map(t => {
         const rate = rateAt(history, currentRate, t.created_at);
         const value = Number(t.order_value || 0);
-        const cut = commissionFor(value, rate);
+        const fee = Number(t.delivery_fee || 0);
+        const cut = commissionFor(fee, rate);
+        const share = round2(Math.max(0, fee - cut));
         totals.trips += 1;
         totals.order_value = round2(totals.order_value + value);
-        totals.delivery_fees = round2(totals.delivery_fees + Number(t.delivery_fee || 0));
+        totals.delivery_fees = round2(totals.delivery_fees + fee);
         totals.commission = round2(totals.commission + cut);
+        totals.driver_share = round2(totals.driver_share + share);
         return {
           id: t.id,
           order_id: t.order_id,
@@ -326,9 +337,10 @@ function router(pool) {
           store_id: t.store_id,
           store_name: t.store_name,
           order_value: value,
-          delivery_fee: Number(t.delivery_fee || 0),
+          delivery_fee: fee,
           rate: { mode: rate.mode, value: rate.value, base: rate.base, label: rateLabel(rate) },
           commission: cut,
+          driver_share: share,
           paid_out: t.payout_id !== null && t.payout_id !== undefined,
           completed_at: t.created_at,
           payment_method: t.payment_method
@@ -337,7 +349,8 @@ function router(pool) {
       res.json({
         range: { from, to },
         rate: { mode: currentRate.mode, value: currentRate.value, base: currentRate.base, label: rateLabel(currentRate) },
-        payer: { value: settings.commission_payer, confirmed: false },
+        payer: { value: settings.commission_payer, confirmed: true, note: 'بتتخصم من رسم التوصيل' },
+        limits: { min: Number(settings.min_delivery_fee), max: Number(settings.max_delivery_fee) },
         totals,
         trips
       });
@@ -363,24 +376,30 @@ function router(pool) {
          FROM users WHERE role = 'driver' ORDER BY id DESC`
       );
       const reports = await pool.query(
-        `SELECT r.driver_id, r.delivery_fee, r.created_at, o.total AS order_value
+        `SELECT r.driver_id, r.delivery_fee, r.created_at, r.payout_id, o.total AS order_value
          FROM admin_reports r LEFT JOIN orders o ON o.id = r.order_id`
       );
       const byDriver = {};
       for (const row of reports.rows) {
-        const d = byDriver[row.driver_id] || (byDriver[row.driver_id] = { trips: 0, fees: 0, value: 0, commission: 0 });
+        const d = byDriver[row.driver_id] || (byDriver[row.driver_id] = { trips: 0, fees: 0, value: 0, commission: 0, share: 0, due: 0 });
         const rate = rateAt(history, currentRate, row.created_at);
+        const fee = Number(row.delivery_fee || 0);
+        const cut = commissionFor(fee, rate);
+        const share = round2(Math.max(0, fee - cut));
         d.trips += 1;
-        d.fees = round2(d.fees + Number(row.delivery_fee || 0));
+        d.fees = round2(d.fees + fee);
         d.value = round2(d.value + Number(row.order_value || 0));
-        d.commission = round2(d.commission + commissionFor(Number(row.order_value || 0), rate));
+        d.commission = round2(d.commission + cut);
+        d.share = round2(d.share + share);
+        if (row.payout_id === null || row.payout_id === undefined) d.due = round2(d.due + share);
       }
       res.json({
         rate: { mode: currentRate.mode, value: currentRate.value, base: currentRate.base, label: rateLabel(currentRate) },
-        payer: { value: settings.commission_payer, confirmed: false },
+        payer: { value: settings.commission_payer, confirmed: true, note: 'بتتخصم من رسم التوصيل' },
+        limits: { min: Number(settings.min_delivery_fee), max: Number(settings.max_delivery_fee) },
         payouts_enabled: settings.payouts_enabled === 'true',
         captains: drivers.rows.map(d => {
-          const m = byDriver[d.id] || { trips: 0, fees: 0, value: 0, commission: 0 };
+          const m = byDriver[d.id] || { trips: 0, fees: 0, value: 0, commission: 0, share: 0, due: 0 };
           return {
             id: d.id,
             name: d.name,
@@ -396,7 +415,9 @@ function router(pool) {
             trips_in_ledger: m.trips,
             trip_value: m.value,
             trip_fees: m.fees,
-            commission_on_trips: m.commission
+            commission_on_trips: m.commission,
+            driver_share: m.share,
+            due: m.due
           };
         })
       });
@@ -415,7 +436,7 @@ function router(pool) {
       commission_value: Number(s.commission_value),
       commission_base: Number(s.commission_base),
       commission_payer: s.commission_payer,
-      payer_confirmed: false,
+      payer_confirmed: true,
       payouts_enabled: s.payouts_enabled === 'true',
       min_delivery_fee: Number(s.min_delivery_fee),
       max_delivery_fee: Number(s.max_delivery_fee),
@@ -696,4 +717,9 @@ function router(pool) {
   return r;
 }
 
-module.exports = { router, initSchema, _internal: { commissionFor, rateAt, rateLabel, settingsMap, SETTING_DEFAULTS } };
+async function getLimits(pool) {
+  const s = await settingsMap(pool);
+  return { min: Number(s.min_delivery_fee), max: Number(s.max_delivery_fee) };
+}
+
+module.exports = { router, initSchema, getLimits, _internal: { commissionFor, rateAt, rateLabel, settingsMap, SETTING_DEFAULTS } };
