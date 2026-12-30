@@ -1874,7 +1874,32 @@ app.get('/v1/driver/me', auth, requireRole('driver'), async (req, res) => {
       [u.id]
     );
     const c = counts.rows[0];
+    // v5.1: المستحق بيتحسب بنفس قاعدة الدفتر (رسم التوصيل ناقص عمولة الإدارة على كل رحلة)
+    let rate = { mode: 'per_amount', value: 5, base: 30 };
+    try {
+      const r = await adminApi.getRate(pool);
+      if (r && Number.isFinite(Number(r.value))) rate = { mode: r.mode, value: Number(r.value), base: Number(r.base || 0) };
+    } catch (e) { /* fallback */ }
+    const commissionFor = (adminApi._internal && typeof adminApi._internal.commissionFor === 'function')
+      ? adminApi._internal.commissionFor
+      : ((f, rt) => Math.round((Number(f) || 0) * (Number(rt.value) || 0) / (rt.mode === 'percent' ? 100 : (Number(rt.base) || 1)) * 100) / 100);
+    const trips = await pool.query(
+      `SELECT delivery_fee FROM orders WHERE driver_id=$1 AND order_state='completed'`,
+      [u.id]
+    );
+    let grossFees = 0;
+    let commissionTotal = 0;
+    trips.rows.forEach((row) => {
+      const f = Number(row.delivery_fee || 0);
+      grossFees += f;
+      commissionTotal += commissionFor(f, rate);
+    });
+    const netDue = Math.max(0, Math.round((grossFees - commissionTotal - Number(u.settled_amount || 0)) * 100) / 100);
     res.json({
+      netDue: netDue,
+      grossFees: Math.round(grossFees * 100) / 100,
+      commissionTotal: Math.round(commissionTotal * 100) / 100,
+      commission: rate,
       id: u.id,
       name: u.name,
       phone: u.phone,
