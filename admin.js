@@ -719,9 +719,15 @@ function router(pool) {
   return r;
 }
 
+async function getRate(pool) {
+  const s = await settingsMap(pool);
+  const rate = { mode: s.commission_mode, value: Number(s.commission_value), base: Number(s.commission_base) };
+  return { mode: rate.mode, value: rate.value, base: rate.base, label: rateLabel(rate) };
+}
+
 async function getLimits(pool) {
   const s = await settingsMap(pool);
   return { min: Number(s.min_delivery_fee), max: Number(s.max_delivery_fee) };
 }
 
-module.exports = { router, initSchema, getLimits, _internal: { commissionFor, rateAt, rateLabel, settingsMap, SETTING_DEFAULTS } };
+module.exports = { router, initSchema, getLimits, getRate, _internal: { commissionFor, rateAt, rateLabel, settingsMap, SETTING_DEFAULTS } };
