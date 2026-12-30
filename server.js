@@ -1070,11 +1070,14 @@ app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) 
   // v4: الكابتن بيحدد رسم التوصيل وقت القبول. السيرفر بيرفض أي رقم برّه 25-30.
   const rawFee = (req.body && req.body.fee !== undefined && req.body.fee !== null && req.body.fee !== '')
     ? Number(req.body.fee) : NaN;
+  const feeRangeText = (MIN_CAPTAIN_FEE === MAX_CAPTAIN_FEE)
+    ? ('رسم التوصيل في التطبيق ' + MIN_CAPTAIN_FEE + ' جنيه')
+    : ('رسم التوصيل لازم يكون بين ' + MIN_CAPTAIN_FEE + ' و ' + MAX_CAPTAIN_FEE + ' جنيه');
   if (!Number.isFinite(rawFee)) {
-    return res.status(400).json({ error: 'حدد رسم التوصيل اللي هتاخده الأول (من ' + MIN_CAPTAIN_FEE + ' لـ ' + MAX_CAPTAIN_FEE + ' جنيه)' });
+    return res.status(400).json({ error: 'حدد رسم التوصيل الأول — ' + feeRangeText });
   }
   if (rawFee < MIN_CAPTAIN_FEE || rawFee > MAX_CAPTAIN_FEE) {
-    return res.status(400).json({ error: 'رسم التوصيل لازم يكون بين ' + MIN_CAPTAIN_FEE + ' و ' + MAX_CAPTAIN_FEE + ' جنيه' });
+    return res.status(400).json({ error: feeRangeText });
   }
   const chosenFee = Math.round(rawFee * 100) / 100;
   const client = await pool.connect();
