@@ -63,6 +63,12 @@ async function initDB() {
  created_at TIMESTAMP DEFAULT NOW()
  );
 
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dropoff_lat DOUBLE PRECISION;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS dropoff_lng DOUBLE PRECISION;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_lat DOUBLE PRECISION;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_lng DOUBLE PRECISION;
+ ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_location_at TIMESTAMP;
+
  CREATE TABLE IF NOT EXISTS admin_reports (
  id SERIAL PRIMARY KEY,
  order_id TEXT REFERENCES orders(id),
@@ -201,8 +207,14 @@ function parseMoney(value) {
 async function createAndDispatch(req, res, type) {
  const {
  storeName, fromDistrictId, toDistrictId, items,
- subtotal, deliveryFee, discount, paymentMethod, receiverPhone, notes
+ subtotal, deliveryFee, discount, paymentMethod, receiverPhone, notes, dropoff
  } = req.body;
+
+ // موقع العميل على الخريطة (اختياري، ما بيأثرش على أي طلب قديم)
+ const dropLatNum = dropoff && Number.isFinite(Number(dropoff.lat)) ? Number(dropoff.lat) : null;
+ const dropLngNum = dropoff && Number.isFinite(Number(dropoff.lng)) ? Number(dropoff.lng) : null;
+ const dropLat = (dropLatNum !== null && Math.abs(dropLatNum) <= 90) ? dropLatNum : null;
+ const dropLng = (dropLngNum !== null && Math.abs(dropLngNum) <= 180) ? dropLngNum : null;
 
  // المبالغ تُحسب على السيرفر فقط، ولا يُعتمد على أي total قادم من التطبيق
  const subtotalNum = parseMoney(subtotal);
@@ -227,15 +239,17 @@ async function createAndDispatch(req, res, type) {
  const { rows } = await client.query(
  `INSERT INTO orders (
  id, type, customer_id, driver_id, store_name, from_district_id, to_district_id,
- items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes
- ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+ items_json, subtotal, delivery_fee, discount, total, payment_method, receiver_phone, notes,
+ dropoff_lat, dropoff_lng
+ ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
  RETURNING *`,
  [
  orderId, type, req.user.id, driver ? driver.id : null,
  storeName || 'مشوار خاص / طرد سريع', fromDistrictId, toDistrictId,
  JSON.stringify(items || []), subtotalNum, safeFee,
  discountNum, safeTotal, paymentMethod || 'cash',
- receiverPhone || null, notes || null
+ receiverPhone || null, notes || null,
+ dropLat, dropLng
  ]
  );
 
@@ -275,7 +289,35 @@ app.get('/v1/orders/:id/track', auth, async (req, res) => {
  [req.params.id]
  );
  if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
- res.json(rows[0]);
+ const order = rows[0];
+ const allowed = req.user.role === 'admin'
+ || order.customer_id === req.user.id
+ || order.driver_id === req.user.id;
+ if (!allowed) return res.status(403).json({ error: 'غير مصرح لك' });
+ res.json(order);
+});
+
+// الكابتن بيبعت موقعه الحالي على الطلب، والعميل بيقراه من /orders/:id/track
+app.post('/v1/drivers/location', auth, async (req, res) => {
+ const { orderId, lat, lng } = req.body || {};
+ const latNum = Number(lat);
+ const lngNum = Number(lng);
+ if (!orderId) return res.status(400).json({ error: 'رقم الطلب مطلوب' });
+ if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || Math.abs(latNum) > 90 || Math.abs(lngNum) > 180) {
+ return res.status(400).json({ error: 'إحداثيات غير صحيحة' });
+ }
+ const { rows } = await pool.query('SELECT id, driver_id, status_step FROM orders WHERE id=$1', [orderId]);
+ if (!rows.length) return res.status(404).json({ error: 'الطلب غير موجود' });
+ const order = rows[0];
+ if (req.user.role !== 'admin' && order.driver_id !== req.user.id) {
+ return res.status(403).json({ error: 'غير مصرح لك' });
+ }
+ if (Number(order.status_step) >= 3) return res.status(409).json({ error: 'الطلب مكتمل بالفعل' });
+ await pool.query(
+ 'UPDATE orders SET driver_lat=$1, driver_lng=$2, driver_location_at=NOW() WHERE id=$3',
+ [latNum, lngNum, orderId]
+ );
+ res.json({ ok: true, orderId, lat: latNum, lng: lngNum });
 });
 
 app.patch('/v1/orders/:id/status', auth, async (req, res) => {
@@ -359,22 +401,13 @@ app.get('/v1/drivers', auth, requireRole('admin'), async (req, res) => {
 
 app.get('/v1/drivers/available', auth, async (req, res) => {
  const district = String(req.query.district || '').trim();
- // Drivers of the requested district come first; drivers with no district set are kept
- // as a fallback so a district is never silently shown as empty. Phone is not returned.
- if (district) {
+ // كل كباتن الخارجة المتاحين: الأقرب لحي الطلب الأول، وبعدهم أي كابتن متاح في المدينة
  const { rows } = await pool.query(
  `SELECT id, name, vehicle, preferred_district, completed_trips
  FROM users WHERE role='driver' AND availability_status='available'
- AND (preferred_district = $1 OR preferred_district IS NULL OR preferred_district = '')
- ORDER BY (preferred_district = $1) DESC NULLS LAST, completed_trips DESC`,
+ ORDER BY (CASE WHEN $1 <> '' AND preferred_district = $1 THEN 0 ELSE 1 END) ASC,
+ completed_trips DESC, id ASC`,
  [district]
- );
- return res.json(rows);
- }
- const { rows } = await pool.query(
- `SELECT id, name, vehicle, preferred_district, completed_trips
- FROM users WHERE role='driver' AND availability_status='available'
- ORDER BY completed_trips DESC`
  );
  res.json(rows);
 });
