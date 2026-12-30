@@ -1222,34 +1222,8 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
   }
 });
 
-/* TEMP-CLEANUP: حذف بيانات الاختبار اللي اتعملت أثناء بناء v3 — بيتشال بعد التحقق */
-async function cleanupV3TestData() {
-  const phones = ['01000000001', '01000000002', '01000000003'];
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const u = await client.query('SELECT id FROM users WHERE phone = ANY($1) AND role <> $2', [phones, 'admin']);
-    const ids = u.rows.map(r => r.id);
-    const orders = await client.query('SELECT id FROM orders WHERE customer_id = ANY($1) OR driver_id = ANY($1)', [ids]);
-    const oids = orders.rows.map(r => r.id);
-    await client.query('DELETE FROM admin_reports WHERE order_id = ANY($1) OR driver_id = ANY($2)', [oids, ids]);
-    await client.query('DELETE FROM order_offers WHERE order_id = ANY($1) OR driver_id = ANY($2)', [oids, ids]);
-    await client.query('DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($2)', [oids, ids]);
-    await client.query('DELETE FROM settlements WHERE driver_id = ANY($1)', [ids]);
-    await client.query('DELETE FROM users WHERE id = ANY($1)', [ids]);
-    await client.query('COMMIT');
-    console.log('TEMP-CLEANUP done: users=' + ids.length + ' orders=' + oids.length);
-  } catch (e) {
-    await client.query('ROLLBACK');
-    console.error('TEMP-CLEANUP failed:', e.message);
-  } finally {
-    client.release();
-  }
-}
-
 const PORT = process.env.PORT || 3000;
-initDB().then(async () => {
-  await cleanupV3TestData();
+initDB().then(() => {
   app.listen(PORT, () => console.log(`Wasalni Kharga API running on port ${PORT}`));
 }).catch(err => {
   console.error('DB Init Failed:', err);
