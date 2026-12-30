@@ -3302,11 +3302,9 @@
     "lat": 25.44326,
     "lng": 30.5447,
     "phones": [],
-    "image": "/v1/media/stores/ksh-amou-ali.jpg",
+    "image": "/v1/media/stores/ksh-amou-ali-g1.jpg",
     "menuSheets": [],
-    "gallery": [
-      "/v1/media/stores/ksh-amou-ali-g1.jpg"
-    ],
+    "gallery": [],
     "rating": 4.1,
     "reviews": 0,
     "reviewsList": [
