@@ -3291,5 +3291,180 @@
         "isAvailable": true
       }
     ]
+  },
+  {
+    "id": "ksh-amou-ali",
+    "placeholder": false,
+    "name": "كشري عمو علي",
+    "category": "food",
+    "addressText": "شارع النبوي المهندس - بجوار محمصة ازءزة، الخارجة",
+    "mapsUrl": "https://maps.app.goo.gl/5jBGYqKLcjPcm9sd6?g_st=ac",
+    "lat": 25.44326,
+    "lng": 30.5447,
+    "phones": [],
+    "image": "/v1/media/stores/ksh-amou-ali.jpg",
+    "menuSheets": [],
+    "gallery": [
+      "/v1/media/stores/ksh-amou-ali-g1.jpg"
+    ],
+    "rating": 4.1,
+    "reviews": 0,
+    "reviewsList": [
+      {
+        "name": "اعرف زراعه",
+        "stars": 3,
+        "text": "جيد"
+      },
+      {
+        "name": "حبة فتات من زمن فات",
+        "stars": 5,
+        "text": "ممتاز"
+      },
+      {
+        "name": "Mahmoud Ahmed",
+        "stars": 5,
+        "text": "ممتاز"
+      },
+      {
+        "name": "محمود محمد عبد محمد قنديل احمد الشامي",
+        "stars": 4,
+        "text": "جيد"
+      },
+      {
+        "name": "Abo Ahmed",
+        "stars": 3,
+        "text": "جيد"
+      },
+      {
+        "name": "احمد سيد",
+        "stars": 5,
+        "text": "الطعام: 5 | الخدمة: 5 | الأجواء: 3"
+      }
+    ],
+    "eta": "",
+    "etaMin": 0,
+    "baseFee": 0,
+    "fee": 25,
+    "feeMin": 25,
+    "feeMax": 25,
+    "isOpen": true,
+    "isFeatured": false,
+    "badge": "",
+    "tags": [],
+    "menuCategories": [
+      "الكشري",
+      "المكرونة",
+      "الطواجن",
+      "الإضافات",
+      "المشروبات",
+      "الباستا"
+    ],
+    "items": [
+      {
+        "id": "ksh-1",
+        "cat": "الكشري",
+        "name": "كشري صغير",
+        "desc": "",
+        "price": 25
+      },
+      {
+        "id": "ksh-2",
+        "cat": "الكشري",
+        "name": "كشري وسط",
+        "desc": "",
+        "price": 35
+      },
+      {
+        "id": "ksh-3",
+        "cat": "الكشري",
+        "name": "كشري كبير",
+        "desc": "",
+        "price": 50
+      },
+      {
+        "id": "ksh-4",
+        "cat": "المكرونة",
+        "name": "مكرونة صغيرة",
+        "desc": "",
+        "price": 20
+      },
+      {
+        "id": "ksh-5",
+        "cat": "المكرونة",
+        "name": "مكرونة كبيرة",
+        "desc": "",
+        "price": 30
+      },
+      {
+        "id": "ksh-6",
+        "cat": "الطواجن",
+        "name": "طاجن مكرونة بالفراخ",
+        "desc": "",
+        "price": 60
+      },
+      {
+        "id": "ksh-7",
+        "cat": "الطواجن",
+        "name": "طاجن بطاطس",
+        "desc": "",
+        "price": 40
+      },
+      {
+        "id": "ksh-8",
+        "cat": "الإضافات",
+        "name": "دقة",
+        "desc": "",
+        "price": 5
+      },
+      {
+        "id": "ksh-9",
+        "cat": "الإضافات",
+        "name": "بصل مقرمش",
+        "desc": "",
+        "price": 5
+      },
+      {
+        "id": "ksh-10",
+        "cat": "المشروبات",
+        "name": "مياه",
+        "desc": "",
+        "price": 10
+      },
+      {
+        "id": "ksh-11",
+        "cat": "المشروبات",
+        "name": "بيبسي",
+        "desc": "",
+        "price": 15
+      },
+      {
+        "id": "ksh-12",
+        "cat": "الباستا",
+        "name": "باستا فراخ",
+        "desc": "",
+        "price": null
+      },
+      {
+        "id": "ksh-13",
+        "cat": "الباستا",
+        "name": "باستا كبدة",
+        "desc": "",
+        "price": null
+      },
+      {
+        "id": "ksh-14",
+        "cat": "الباستا",
+        "name": "باستا لحمة",
+        "desc": "",
+        "price": null
+      },
+      {
+        "id": "ksh-15",
+        "cat": "الباستا",
+        "name": "باستا سجق",
+        "desc": "",
+        "price": null
+      }
+    ]
   }
 ]

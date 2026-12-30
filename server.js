@@ -172,6 +172,7 @@ async function initDB() {
   sort_order INT DEFAULT 0
  );
  CREATE INDEX IF NOT EXISTS store_items_store_idx ON store_items(store_id);
+ ALTER TABLE store_items ALTER COLUMN price DROP NOT NULL;
 
  CREATE TABLE IF NOT EXISTS order_offers (
   id SERIAL PRIMARY KEY,
@@ -293,8 +294,11 @@ async function importStores(stores) {
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         if (!it || !it.id || !it.name) continue;
-        const price = Number(it.price);
-        if (!Number.isFinite(price) || price < 0) continue;
+        // صنف من غير سعر: بيتخزن بـ price = NULL ويظهر في المنيو «السعر عند الطلب»
+        const rawPrice = it.price;
+        const priceless = rawPrice === null || rawPrice === undefined || rawPrice === '';
+        const price = priceless ? null : Number(rawPrice);
+        if (!priceless && (!Number.isFinite(price) || price < 0)) continue;
         await client.query(
           `INSERT INTO store_items (id, store_id, section, name, description, price, is_popular, is_available, sort_order)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
@@ -379,7 +383,7 @@ function shapeStore(storeRow, items) {
       cat: cat,
       name: it.name,
       desc: it.description || '',
-      price: Number(it.price),
+      price: (it.price === null || it.price === undefined) ? null : Number(it.price),
       popular: it.is_popular === true
     };
   });
@@ -563,6 +567,11 @@ async function buildQuote({ storeId, items, couponCode }) {
     const dbIt = dbItems[w.id];
     if (!dbIt) {
       const err = new Error('صنف غير متاح في هذا المتجر');
+      err.status = 400;
+      throw err;
+    }
+    if (dbIt.price === null || dbIt.price === undefined) {
+      const err = new Error('الصنف ده سعره عند الطلب — مش متاح للطلب حالياً');
       err.status = 400;
       throw err;
     }
