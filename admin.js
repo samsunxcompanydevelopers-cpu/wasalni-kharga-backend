@@ -70,6 +70,8 @@ async function initSchema(pool) {
       [key, SETTING_DEFAULTS[key]]
     );
   }
+  // ترقية: الحد الأدنى لرسم التوصيل كان 25 وبقى 30 — بنغيّر القيمة القديمة بس
+  await pool.query("UPDATE app_settings SET value='30', updated_at=NOW() WHERE key='min_delivery_fee' AND value='25'");
   // نسجّل البداية في التاريخ مرة واحدة، عشان أي رحلة قديمة تلاقي نسبة تحسبها
   const hist = await pool.query('SELECT COUNT(*)::int AS cnt FROM app_settings_history');
   if (hist.rows[0].cnt === 0) {
