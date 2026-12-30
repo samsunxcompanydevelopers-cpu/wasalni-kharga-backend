@@ -594,8 +594,8 @@ async function attachDispatch(rows) {
   oRes.rows.forEach(r => { live[r.order_id] = r.live; });
   return rows.map(r => {
     const o = Object.assign({}, r);
-    if (r.driver_id) o.dispatch_status = 'accepted';
-    else if (r.order_state === 'cancelled') o.dispatch_status = 'cancelled';
+    if (r.order_state === 'cancelled') o.dispatch_status = 'cancelled';
+    else if (r.driver_id) o.dispatch_status = 'accepted';
     else o.dispatch_status = (live[r.id] > 0) ? 'offered' : 'waiting';
     o.live_offers = live[r.id] || 0;
     return o;
