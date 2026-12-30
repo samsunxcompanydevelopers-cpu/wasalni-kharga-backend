@@ -2142,9 +2142,31 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       [phones, 'admin']
     );
     const ids = usersRes.rows.map((r) => r.id);
+    // v5: كل الطلبات اللي بتتخص الحسابات دي، عشان سجلات الفلوس والحالات والتقييمات تتمسح معاها
+    const ownedOrders = await client.query(
+      'SELECT id FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
+      [orderIds, ids, ids]
+    );
+    const allOrderIds = Array.from(new Set(orderIds.concat(ownedOrders.rows.map((r) => r.id))));
+    const moneyEvents = await client.query(
+      'DELETE FROM money_events WHERE order_id = ANY($1)',
+      [allOrderIds]
+    );
+    const orderEvents = await client.query(
+      'DELETE FROM order_events WHERE order_id = ANY($1)',
+      [allOrderIds]
+    );
+    const captainRatings = await client.query(
+      'DELETE FROM captain_ratings WHERE order_id = ANY($1) OR driver_id = ANY($2) OR customer_id = ANY($2)',
+      [allOrderIds, ids]
+    );
+    const complaints = await client.query(
+      'DELETE FROM complaints WHERE order_id = ANY($1) OR driver_id = ANY($2) OR customer_id = ANY($2)',
+      [allOrderIds, ids]
+    );
     const reports = await client.query(
       'DELETE FROM admin_reports WHERE order_id = ANY($1) OR driver_id = ANY($2)',
-      [orderIds, ids]
+      [allOrderIds, ids]
     );
     const offers = await client.query(
       'DELETE FROM order_offers WHERE order_id = ANY($1) OR driver_id = ANY($2)',
@@ -2152,7 +2174,7 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
     );
     const orders = await client.query(
       'DELETE FROM orders WHERE id = ANY($1) OR customer_id = ANY($2) OR driver_id = ANY($3)',
-      [orderIds, ids, ids]
+      [allOrderIds, ids, ids]
     );
     const ratings = await client.query(
       'DELETE FROM store_ratings WHERE customer_id = ANY($1) OR order_id = ANY($2)',
@@ -2167,6 +2189,10 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
     res.json({
       ok: true,
       deletedOrders: orders.rowCount,
+      deletedMoneyEvents: moneyEvents.rowCount,
+      deletedOrderEvents: orderEvents.rowCount,
+      deletedCaptainRatings: captainRatings.rowCount,
+      deletedComplaints: complaints.rowCount,
       deletedOffers: offers.rowCount,
       deletedReports: reports.rowCount,
       deletedRatings: ratings.rowCount,
