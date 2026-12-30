@@ -69,6 +69,18 @@ async function initDB() {
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_lng DOUBLE PRECISION;
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_location_at TIMESTAMP;
 
+ // تنضيف بيانات التحقق من الإصدار 2 (بيتنفذ على كل تشغيل، آمن لو اتكرر)
+ try {
+ const r1 = await pool.query("DELETE FROM admin_reports WHERE order_id = 'KH-68834'");
+ const r2 = await pool.query("DELETE FROM orders WHERE id = 'KH-68834'");
+ const r3 = await pool.query("DELETE FROM users WHERE phone IN ('01000000001','01000000002') AND role <> 'admin'");
+ const c1 = await pool.query("SELECT count(*)::int AS n FROM orders WHERE id = 'KH-68834'");
+ const c2 = await pool.query("SELECT count(*)::int AS n FROM users WHERE phone IN ('01000000001','01000000002')");
+ console.log('v2-testdata-cleanup', JSON.stringify({ reportsDeleted: r1.rowCount, ordersDeleted: r2.rowCount, usersDeleted: r3.rowCount, ordersLeft: c1.rows[0].n, usersLeft: c2.rows[0].n }));
+ } catch (e) {
+ console.error('v2-testdata-cleanup failed', e.message);
+ }
+
  CREATE TABLE IF NOT EXISTS admin_reports (
  id SERIAL PRIMARY KEY,
  order_id TEXT REFERENCES orders(id),
