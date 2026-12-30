@@ -429,6 +429,22 @@ function router(pool) {
     }
   });
 
+  /* ------------------------------ العملاء ------------------------------ */
+  r.get('/customers', async (req, res) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.name, u.phone, u.district_id, u.created_at,
+                (SELECT COUNT(*)::int FROM orders o WHERE o.customer_id = u.id) AS orders,
+                (SELECT MAX(o.created_at) FROM orders o WHERE o.customer_id = u.id) AS last_order
+         FROM users u WHERE u.role = 'customer' ORDER BY u.id DESC LIMIT 300`
+      );
+      res.json({ customers: rows });
+    } catch (e) {
+      console.error('customers failed:', e.message);
+      res.status(500).json({ error: 'تعذر تحميل العملاء' });
+    }
+  });
+
   /* ------------------------------ الإعدادات ------------------------------ */
   r.get('/settings', async (req, res) => {
     const s = await settingsMap(pool);
