@@ -1,0 +1,42 @@
+name: keep-alive
+
+# Keeps the Wasalni Kharga API warm on Render's free plan, which spins the
+# instance down after 15 minutes without inbound traffic.
+# This workflow is read-only: no checkout, no secrets, no writes to the repo.
+# It only sends a GET to a public URL.
+
+on:
+  schedule:
+    # GitHub's scheduler is best-effort and can run several minutes late, so
+    # two offset schedules give a ping roughly every 2-3 minutes, comfortably
+    # inside Render's 15-minute idle window.
+    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: GET /v1/health
+        run: |
+          url="https://wasalni-kharga-api.onrender.com/v1/health"
+          for attempt in 1 2 3 4; do
+            code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 90 "$url") || code="000"
+            echo "attempt ${attempt}: HTTP ${code}"
+            if [ "$code" = "200" ]; then
+              cat /tmp/health.json
+              echo
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "health endpoint did not return 200 after 4 attempts"
+          exit 1
