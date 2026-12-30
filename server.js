@@ -210,8 +210,16 @@ async function initDB() {
  ALTER TABLE orders ADD COLUMN IF NOT EXISTS fee_set_at TIMESTAMP;
   `);
 
+  // حساب الإدارة ممكن يكون بنفس رقم حساب العميل: القيد بقى على (الرقم + النوع)
+  try {
+    await pool.query('ALTER TABLE users DROP CONSTRAINT IF EXISTS users_phone_key');
+    await pool.query('ALTER TABLE users ADD CONSTRAINT users_phone_role_key UNIQUE (phone, role)');
+  } catch (e) {
+    if (e.code !== '42710' && e.code !== '42P07') console.error('phone/role constraint:', e.message);
+  }
+
   if (process.env.ADMIN_PHONE && process.env.ADMIN_PASSWORD) {
-    const exists = await pool.query('SELECT id FROM users WHERE phone=$1', [process.env.ADMIN_PHONE]);
+    const exists = await pool.query("SELECT id FROM users WHERE phone=$1 AND role='admin'", [process.env.ADMIN_PHONE]);
     if (!exists.rows.length) {
       const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
       await pool.query(
@@ -484,11 +492,30 @@ app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharg
 
 // إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
 // التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
-app.get('/v1/config', (req, res) => {
+app.get('/v1/config', async (req, res) => {
+  let feeMin = MIN_CAPTAIN_FEE;
+  let feeMax = MAX_CAPTAIN_FEE;
+  try {
+    const lim = await adminApi.getLimits(pool);
+    if (lim && Number.isFinite(lim.min) && Number.isFinite(lim.max) && lim.max >= lim.min) {
+      feeMin = lim.min;
+      feeMax = lim.max;
+    }
+  } catch (e) { /* fallback to env defaults */ }
+  // العمولة الحقيقية بتيجي من إعدادات الإدارة: 5 لكل 30 من رسم التوصيل افتراضياً
+  let commission = { mode: 'per_amount', value: 5, base: 30, label: '5 ج.م لكل 30 ج.م من رسم التوصيل' };
+  try {
+    const r = await adminApi.getRate(pool);
+    if (r && Number.isFinite(r.value)) commission = r;
+  } catch (e) { /* fallback to the default above */ }
+  const derivedPct = commission.mode === 'percent'
+    ? commission.value
+    : Math.round((commission.value / (commission.base || 1)) * 10000) / 100;
   res.json({
-    deliveryFeeMin: MIN_CAPTAIN_FEE,
-    deliveryFeeMax: MAX_CAPTAIN_FEE,
-    commissionPct: DEFAULT_COMMISSION,
+    deliveryFeeMin: feeMin,
+    deliveryFeeMax: feeMax,
+    commission: commission,
+    commissionPct: derivedPct,
     captainCutNote: CAPTAIN_CUT_NOTE || null
   });
 });
@@ -534,15 +561,25 @@ app.post('/v1/auth/register', async (req, res) => {
 });
 
 app.post('/v1/auth/login', async (req, res) => {
-  const { phone, password } = req.body;
+  const { phone, password, role } = req.body;
   if (!phone || !password) return res.status(400).json({ error: 'أدخل رقم الهاتف وكلمة المرور' });
+  if (role && !['customer', 'driver', 'admin'].includes(role)) {
+    return res.status(400).json({ error: 'نوع الحساب غير صحيح' });
+  }
 
-  const { rows } = await pool.query('SELECT * FROM users WHERE phone=$1', [phone.trim()]);
+  // نفس الرقم ممكن يكون عليه حساب عميل وحساب إدارة: بنجرب كلمة المرور على كل حساب
+  // ولو التطبيق حدد النوع بنقصر البحث عليه
+  const params = [phone.trim()];
+  let sql = 'SELECT * FROM users WHERE phone=$1';
+  if (role) { sql += ' AND role=$2'; params.push(role); }
+  const { rows } = await pool.query(sql, params);
   if (!rows.length) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
 
-  const user = rows[0];
-  const ok = await bcrypt.compare(password, user.password_hash);
-  if (!ok) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+  let user = null;
+  for (const row of rows) {
+    if (await bcrypt.compare(password, row.password_hash)) { user = row; break; }
+  }
+  if (!user) return res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
 
   delete user.password_hash;
   res.json({ token: signUser(user), user });
@@ -1067,17 +1104,26 @@ app.get('/v1/driver/offers', auth, requireRole('driver'), async (req, res) => {
 });
 
 app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) => {
-  // v4: الكابتن بيحدد رسم التوصيل وقت القبول. السيرفر بيرفض أي رقم برّه 25-30.
+  // الكابتن بيحدد رسم التوصيل وقت القبول. الحدود بتيجي من إعدادات الإدارة
+  // (أقل 30 وأعلى 30 افتراضياً)، ولو الإعدادات مش متاحة بنرجع لقيم البيئة.
+  let feeMin = MIN_CAPTAIN_FEE;
+  let feeMax = MAX_CAPTAIN_FEE;
+  try {
+    const lim = await adminApi.getLimits(pool);
+    if (lim && Number.isFinite(lim.min) && Number.isFinite(lim.max) && lim.max >= lim.min) {
+      feeMin = lim.min;
+      feeMax = lim.max;
+    }
+  } catch (e) {
+    console.error('fee limits read failed:', e.message);
+  }
   const rawFee = (req.body && req.body.fee !== undefined && req.body.fee !== null && req.body.fee !== '')
     ? Number(req.body.fee) : NaN;
-  const feeRangeText = (MIN_CAPTAIN_FEE === MAX_CAPTAIN_FEE)
-    ? ('رسم التوصيل في التطبيق ' + MIN_CAPTAIN_FEE + ' جنيه')
-    : ('رسم التوصيل لازم يكون بين ' + MIN_CAPTAIN_FEE + ' و ' + MAX_CAPTAIN_FEE + ' جنيه');
   if (!Number.isFinite(rawFee)) {
-    return res.status(400).json({ error: 'حدد رسم التوصيل الأول — ' + feeRangeText });
+    return res.status(400).json({ error: 'حدد رسم التوصيل اللي هتاخده الأول (من ' + feeMin + ' لـ ' + feeMax + ' جنيه)' });
   }
-  if (rawFee < MIN_CAPTAIN_FEE || rawFee > MAX_CAPTAIN_FEE) {
-    return res.status(400).json({ error: feeRangeText });
+  if (rawFee < feeMin || rawFee > feeMax) {
+    return res.status(400).json({ error: 'رسم التوصيل لازم يكون بين ' + feeMin + ' و ' + feeMax + ' جنيه' });
   }
   const chosenFee = Math.round(rawFee * 100) / 100;
   const client = await pool.connect();
@@ -1455,11 +1501,6 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       'DELETE FROM settlements WHERE driver_id = ANY($1)',
       [ids]
     );
-    // تقييمات التطبيق بتتشال كمان، وإلا تقييم حساب تجريبي يفضل ظاهر على المتجر
-    const ratings = await client.query(
-      'DELETE FROM store_ratings WHERE customer_id = ANY($1) OR order_id = ANY($2)',
-      [ids, orderIds]
-    );
     const users = await client.query('DELETE FROM users WHERE id = ANY($1)', [ids]);
     await client.query('COMMIT');
     res.json({
@@ -1468,7 +1509,6 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       deletedOffers: offers.rowCount,
       deletedReports: reports.rowCount,
       deletedSettlements: settlements.rowCount,
-      deletedRatings: ratings.rowCount,
       deletedUsers: users.rowCount,
       removedPhones: phones,
       removedOrderIds: orderIds
