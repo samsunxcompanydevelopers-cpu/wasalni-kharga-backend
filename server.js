@@ -484,10 +484,19 @@ app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharg
 
 // إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
 // التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
-app.get('/v1/config', (req, res) => {
+app.get('/v1/config', async (req, res) => {
+  let feeMin = MIN_CAPTAIN_FEE;
+  let feeMax = MAX_CAPTAIN_FEE;
+  try {
+    const lim = await adminApi.getLimits(pool);
+    if (lim && Number.isFinite(lim.min) && Number.isFinite(lim.max) && lim.max >= lim.min) {
+      feeMin = lim.min;
+      feeMax = lim.max;
+    }
+  } catch (e) { /* fallback to env defaults */ }
   res.json({
-    deliveryFeeMin: MIN_CAPTAIN_FEE,
-    deliveryFeeMax: MAX_CAPTAIN_FEE,
+    deliveryFeeMin: feeMin,
+    deliveryFeeMax: feeMax,
     commissionPct: DEFAULT_COMMISSION,
     captainCutNote: CAPTAIN_CUT_NOTE || null
   });
@@ -1067,17 +1076,26 @@ app.get('/v1/driver/offers', auth, requireRole('driver'), async (req, res) => {
 });
 
 app.post('/v1/orders/:id/accept', auth, requireRole('driver'), async (req, res) => {
-  // v4: الكابتن بيحدد رسم التوصيل وقت القبول. السيرفر بيرفض أي رقم برّه 25-30.
+  // الكابتن بيحدد رسم التوصيل وقت القبول. الحدود بتيجي من إعدادات الإدارة
+  // (أقل 30 وأعلى 30 افتراضياً)، ولو الإعدادات مش متاحة بنرجع لقيم البيئة.
+  let feeMin = MIN_CAPTAIN_FEE;
+  let feeMax = MAX_CAPTAIN_FEE;
+  try {
+    const lim = await adminApi.getLimits(pool);
+    if (lim && Number.isFinite(lim.min) && Number.isFinite(lim.max) && lim.max >= lim.min) {
+      feeMin = lim.min;
+      feeMax = lim.max;
+    }
+  } catch (e) {
+    console.error('fee limits read failed:', e.message);
+  }
   const rawFee = (req.body && req.body.fee !== undefined && req.body.fee !== null && req.body.fee !== '')
     ? Number(req.body.fee) : NaN;
-  const feeRangeText = (MIN_CAPTAIN_FEE === MAX_CAPTAIN_FEE)
-    ? ('رسم التوصيل في التطبيق ' + MIN_CAPTAIN_FEE + ' جنيه')
-    : ('رسم التوصيل لازم يكون بين ' + MIN_CAPTAIN_FEE + ' و ' + MAX_CAPTAIN_FEE + ' جنيه');
   if (!Number.isFinite(rawFee)) {
-    return res.status(400).json({ error: 'حدد رسم التوصيل الأول — ' + feeRangeText });
+    return res.status(400).json({ error: 'حدد رسم التوصيل اللي هتاخده الأول (من ' + feeMin + ' لـ ' + feeMax + ' جنيه)' });
   }
-  if (rawFee < MIN_CAPTAIN_FEE || rawFee > MAX_CAPTAIN_FEE) {
-    return res.status(400).json({ error: feeRangeText });
+  if (rawFee < feeMin || rawFee > feeMax) {
+    return res.status(400).json({ error: 'رسم التوصيل لازم يكون بين ' + feeMin + ' و ' + feeMax + ' جنيه' });
   }
   const chosenFee = Math.round(rawFee * 100) / 100;
   const client = await pool.connect();
