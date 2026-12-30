@@ -601,7 +601,7 @@ function shapeStore(storeRow, items) {
 /* =========================================================================
    الصحة والتسجيل
    ========================================================================= */
-app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 5 }));
+app.get('/v1/health', (req, res) => res.json({ ok: true, service: 'wasalni-kharga-api', version: 5.1 }));
 
 // إعدادات عامة للتطبيق: مدى رسم التوصيل اللي الكابتن بيختاره جواه.
 // التطبيق بيقراها بدل ما يحبس الأرقام في الكود، فأي تغيير هنا بيوصل للتطبيق من غير نسخة جديدة.
@@ -1580,6 +1580,18 @@ app.patch('/v1/orders/:id/status', auth, async (req, res) => {
 // الفلوس بتتحرك في مكان واحد بس: لما العميل يأكد إن الطلب وصل فعلاً.
 async function releaseOrderMoney(client, order, actorRole, actorId, note) {
   const fee = Number(order.delivery_fee || 0);
+  // v5.1: العمولة بتيجي من إعدادات الإدارة نفسها اللي دفتر الحسابات بيقرا منها
+  // (5 ج.م لكل 30 ج.م من رسم التوصيل افتراضياً)، مش من نسبة محبوسة في الكود.
+  let rate = { mode: 'per_amount', value: 5, base: 30 };
+  try {
+    const r = await adminApi.getRate(pool);
+    if (r && Number.isFinite(Number(r.value))) rate = { mode: r.mode, value: Number(r.value), base: Number(r.base || 0) };
+  } catch (e) {
+    console.error('commission rate read failed:', e.message);
+  }
+  const commissionFor = (adminApi._internal && typeof adminApi._internal.commissionFor === 'function')
+    ? adminApi._internal.commissionFor
+    : ((f, rt) => Math.round((Number(f) || 0) * (Number(rt.value) || 0) / (rt.mode === 'percent' ? 100 : (Number(rt.base) || 1)) * 100) / 100);
   let driverCut = 0;
   if (order.driver_id) {
     const drvRes = await client.query(
@@ -1596,9 +1608,22 @@ async function releaseOrderMoney(client, order, actorRole, actorId, note) {
     if (activeLeft.rows[0].cnt === 0) {
       await client.query("UPDATE users SET availability_status='available' WHERE id=$1", [drv.id]);
     }
-    const netTotal = Math.round(Number(drv.earned_fees) * (1 - DEFAULT_COMMISSION / 100));
-    const totalDue = Math.max(0, netTotal - Number(drv.settled_amount));
-    driverCut = Math.round(fee * (1 - DEFAULT_COMMISSION / 100));
+    // نصيب الكابتن = رسم التوصيل ناقص عمولة التطبيق على نفس الرحلة
+    const commission = commissionFor(fee, rate);
+    driverCut = Math.max(0, Math.round((fee - commission) * 100) / 100);
+    // المستحق بيتحسب بنفس قاعدة الدفتر: مجموع الرسوم ناقص العمولة على كل رحلة ناقص المسدد
+    const tripsRes = await client.query(
+      `SELECT delivery_fee FROM orders WHERE driver_id=$1 AND order_state='completed'`,
+      [drv.id]
+    );
+    let grossFees = 0;
+    let totalCommission = 0;
+    tripsRes.rows.forEach((row) => {
+      const f = Number(row.delivery_fee || 0);
+      grossFees += f;
+      totalCommission += commissionFor(f, rate);
+    });
+    const totalDue = Math.max(0, Math.round((grossFees - totalCommission - Number(drv.settled_amount || 0)) * 100) / 100);
     await client.query(
       `INSERT INTO admin_reports (
    order_id, driver_id, driver_name, wallet_type, wallet_number,
@@ -1609,15 +1634,22 @@ async function releaseOrderMoney(client, order, actorRole, actorId, note) {
     );
   }
   await client.query('UPDATE orders SET settled_to_ledger=TRUE WHERE id=$1', [order.id]);
+  const commissionPaid = Math.max(0, Math.round((fee - driverCut) * 100) / 100);
   await client.query(
     `INSERT INTO money_events (order_id, event, amount, actor_role, actor_id, detail)
      VALUES ($1,'money_released',$2,$3,$4,$5::jsonb)`,
     [order.id, driverCut, actorRole, actorId, JSON.stringify({
-      deliveryFee: fee, driverCut: driverCut, commissionPct: DEFAULT_COMMISSION,
-      total: Number(order.total || 0), note: note || null
+      deliveryFee: fee,
+      captainShare: driverCut,
+      commission: commissionPaid,
+      commissionMode: rate.mode,
+      commissionValue: rate.value,
+      commissionBase: rate.base,
+      total: Number(order.total || 0),
+      note: note || null
     })]
   );
-  return { deliveryFee: fee, driverCut: driverCut, released: true };
+  return { deliveryFee: fee, driverCut: driverCut, commission: commissionPaid, released: true };
 }
 
 // العميل بيأكد استلام الطلب: هنا بس الطلب بيتقفل والفلوس بتتحرر.
@@ -2130,16 +2162,23 @@ const TEST_PHONES = ['01000000001', '01000000002'];
 const TEST_ORDER_IDS = ['KH-47150', 'KH-54196', 'ER-73237', 'KH-68834'];
 
 app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, res) => {
-  const extraPhones = Array.isArray(req.body && req.body.phones) ? req.body.phones : [];
-  const extraOrderIds = Array.isArray(req.body && req.body.orderIds) ? req.body.orderIds : [];
+  const extraPhones = Array.isArray(req.body && req.body.phones) ? req.body.phones.map(String) : [];
+  const extraOrderIds = Array.isArray(req.body && req.body.orderIds) ? req.body.orderIds.map(String) : [];
+  // v5.1: حذف بكود الحساب أو كود الطلب نفسه — للصفوف اللي مش مرتبطة برقم تليفون،
+  // زي حساب كابتن على رقم صاحب المشروع. أي حساب إدارة مستثنى دايماً.
+  const extraDriverIds = Array.isArray(req.body && req.body.driverIds)
+    ? req.body.driverIds.map(Number).filter((n) => Number.isFinite(n)) : [];
+  const extraUserIds = Array.isArray(req.body && req.body.userIds)
+    ? req.body.userIds.map(Number).filter((n) => Number.isFinite(n)) : [];
   const phones = TEST_PHONES.concat(extraPhones);
   const orderIds = TEST_ORDER_IDS.concat(extraOrderIds);
+  const directIds = extraDriverIds.concat(extraUserIds);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const usersRes = await client.query(
-      'SELECT id FROM users WHERE phone = ANY($1) AND role <> $2',
-      [phones, 'admin']
+      "SELECT id FROM users WHERE (phone = ANY($1) OR id = ANY($3)) AND role <> $2",
+      [phones, 'admin', directIds]
     );
     const ids = usersRes.rows.map((r) => r.id);
     // v5: كل الطلبات اللي بتتخص الحسابات دي، عشان سجلات الفلوس والحالات والتقييمات تتمسح معاها
@@ -2199,7 +2238,8 @@ app.post('/v1/admin/cleanup-test-data', auth, requireRole('admin'), async (req, 
       deletedSettlements: settlements.rowCount,
       deletedUsers: users.rowCount,
       removedPhones: phones,
-      removedOrderIds: orderIds
+      removedOrderIds: orderIds,
+      removedUserIds: ids
     });
   } catch (e) {
     await client.query('ROLLBACK');
